@@ -4868,6 +4868,32 @@ JS_PUBLIC_API bool DescribeScriptedCaller(AutoFilename* filename, JSContext* cx,
   }
 
   NonBuiltinFrameIter i(cx, cx->realm()->principals());
+
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  JS::Rooted<JSScript*> tierScript(cx);
+  jsbytecode* tierPc = nullptr;
+  js::Activation* tierActivation = nullptr;
+  js::ExternalNonBuiltinFrame(cx, i.done() ? nullptr : i.activation(),
+                              &tierScript, &tierPc, &tierActivation);
+  if (tierScript) {
+    if (tierActivation && tierActivation->scriptedCallerIsHidden()) {
+      return false;
+    }
+    if (filename) {
+      filename->setScriptSource(tierScript->scriptSource());
+    }
+    JS::LimitedColumnNumberOneOrigin tierColumn;
+    unsigned tierLine = js::PCToLineNumber(tierScript, tierPc, &tierColumn);
+    if (lineno) {
+      *lineno = tierLine;
+    }
+    if (column) {
+      *column = JS::ColumnNumberOneOrigin(tierColumn.oneOriginValue());
+    }
+    return true;
+  }
+#endif
+
   if (i.done()) {
     return false;
   }

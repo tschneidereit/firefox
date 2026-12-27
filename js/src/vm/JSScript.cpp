@@ -68,6 +68,7 @@
 #include "vm/JSONPrinter.h"  // JSONPrinter
 #include "vm/Opcodes.h"
 #include "vm/PortableBaselineInterpret.h"
+#include "vm/SavedStacks.h"
 #include "vm/Scope.h"  // Scope
 #include "vm/SharedImmutableStringsCache.h"
 #include "vm/StencilEnums.h"  // TryNote, TryNoteKind, ScopeNote
@@ -3111,6 +3112,19 @@ void js::DescribeScriptedCallerForCompilation(
     JSContext* cx, MutableHandleScript maybeScript, const char** file,
     uint32_t* linenop, uint32_t* pcOffset, bool* mutedErrors) {
   NonBuiltinFrameIter iter(cx, cx->realm()->principals());
+
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  jsbytecode* tierPc = nullptr;
+  ExternalNonBuiltinFrame(cx, iter.done() ? nullptr : iter.activation(),
+                          maybeScript, &tierPc);
+  if (maybeScript) {
+    *file = maybeScript->filename();
+    *linenop = PCToLineNumber(maybeScript, tierPc);
+    *pcOffset = maybeScript->pcToOffset(tierPc);
+    *mutedErrors = maybeScript->mutedErrors();
+    return;
+  }
+#endif
 
   if (iter.done()) {
     maybeScript.set(nullptr);
