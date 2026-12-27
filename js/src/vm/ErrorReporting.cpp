@@ -22,6 +22,7 @@
 #include "vm/FrameIter.h"
 #include "vm/GlobalObject.h"
 #include "vm/JSContext.h"
+#include "vm/SavedStacks.h"
 
 using namespace js;
 
@@ -188,6 +189,24 @@ static void PopulateReportBlame(JSContext* cx, JSErrorReport* report) {
    * rather than a builtin frame and which we're allowed to know about.
    */
   NonBuiltinFrameIter iter(cx, realm->principals());
+
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  // A frame of the external tier that is above the iterator's frame.
+  JS::Rooted<JSScript*> tierScript(cx);
+  jsbytecode* tierPc = nullptr;
+  ExternalNonBuiltinFrame(cx, iter.done() ? nullptr : iter.activation(),
+                          &tierScript, &tierPc);
+  if (tierScript) {
+    report->filename = JS::ConstUTF8CharsZ(tierScript->filename());
+    report->sourceId = tierScript->scriptSource()->id();
+    JS::LimitedColumnNumberOneOrigin column;
+    report->lineno = PCToLineNumber(tierScript, tierPc, &column);
+    report->column = JS::ColumnNumberOneOrigin(column.oneOriginValue());
+    report->isMuted = tierScript->mutedErrors();
+    return;
+  }
+#endif
+
   if (iter.done()) {
     return;
   }

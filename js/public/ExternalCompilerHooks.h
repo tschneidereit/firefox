@@ -36,6 +36,7 @@
 
 namespace js {
 class AbstractGeneratorObject;
+class Activation;
 class NativeObject;
 class ObjectFuse;
 class SharedShape;
@@ -61,6 +62,15 @@ enum class ExternalObjectMutation : uint32_t {
 };
 
 enum class ExternalEnterStatus : uint32_t { NotEntered, Ok, Error };
+
+// A frame of the external tier, for `ExternalCompilerHooks::forEachFrame`.
+struct ExternalTierFrame {
+  JSScript* script;
+  // The bytecode offset of the op that the frame is executing.
+  uint32_t pcOffset;
+  // The value of `cx->activation()` when the tier was entered, or null.
+  js::Activation* activation;
+};
 
 // Every hook receives the context the engine is running on. The one site
 // without a context of its own, the slot-store choke, passes the runtime's
@@ -142,6 +152,16 @@ struct ExternalCompilerHooks {
   // Lower bound on the fixed-slot estimate for constructor `this` objects
   // (0 leaves the engine's estimate alone).
   uint32_t minConstructorThisSlots;
+
+  // Calls `frame` for each of the tier's live frames on `cx`, newest first,
+  // until it returns false. Used for stack captures such as `Error.stack`, the
+  // location of an error, and queries for the scripted caller. A frame without
+  // a script, or with an offset outside its script, is ignored.
+  // Must not GC, run script or throw. An exception may be pending. Null if the
+  // tier doesn't report its frames.
+  void (*forEachFrame)(JSContext* cx,
+                       bool (*frame)(void* closure, const ExternalTierFrame& f),
+                       void* closure);
 
   // RegExp: decide a match before the engine's own matcher runs. Return true
   // with *status set to take over; false to fall through.

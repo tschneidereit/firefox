@@ -277,10 +277,25 @@ static ErrorObject* CreateErrorObject(JSContext* cx, const CallArgs& args,
   // Find the scripted caller, but only ones we're allowed to know about.
   NonBuiltinFrameIter iter(cx, cx->realm()->principals());
 
+  // A frame of the external tier that is above the iterator's frame.
+  RootedScript tierScript(cx);
+  jsbytecode* tierPc = nullptr;
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  ExternalNonBuiltinFrame(cx, iter.done() ? nullptr : iter.activation(),
+                          &tierScript, &tierPc);
+#endif
+
   RootedString fileName(cx);
   uint32_t sourceId = 0;
   if (!hasOptions && args.length() > messageArg + 1) {
     fileName = ToString<CanGC>(cx, args[messageArg + 1]);
+  } else if (tierScript) {
+    fileName = cx->runtime()->emptyString;
+    if (const char* cfilename = tierScript->filename()) {
+      fileName = JS_NewStringCopyUTF8Z(
+          cx, JS::ConstUTF8CharsZ(cfilename, strlen(cfilename)));
+    }
+    sourceId = tierScript->scriptSource()->id();
   } else {
     fileName = cx->runtime()->emptyString;
     if (!iter.done()) {
@@ -303,6 +318,10 @@ static ErrorObject* CreateErrorObject(JSContext* cx, const CallArgs& args,
     if (!ToUint32(cx, args[messageArg + 2], &lineNumber)) {
       return nullptr;
     }
+  } else if (tierScript) {
+    JS::LimitedColumnNumberOneOrigin tmp;
+    lineNumber = PCToLineNumber(tierScript, tierPc, &tmp);
+    columnNumber = JS::ColumnNumberOneOrigin(tmp.oneOriginValue());
   } else {
     JS::TaggedColumnNumberOneOrigin tmp;
     lineNumber = iter.done() ? 0 : iter.computeLine(&tmp);

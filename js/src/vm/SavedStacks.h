@@ -10,6 +10,7 @@
 #include "mozilla/Maybe.h"
 
 #include "js/ColumnNumber.h"  // JS::TaggedColumnNumberOneOrigin
+#include "js/GCVector.h"
 #include "js/HashTable.h"
 #include "js/Stack.h"
 #include "vm/SavedFrame.h"
@@ -301,6 +302,9 @@ class SavedStacks {
 
   [[nodiscard]] bool getLocation(JSContext* cx, const FrameIter& iter,
                                  MutableHandle<LocationValue> locationp);
+  [[nodiscard]] bool getLocation(JSContext* cx, HandleScript script,
+                                 jsbytecode* pc,
+                                 MutableHandle<LocationValue> locationp);
 };
 
 template <typename Wrapper>
@@ -337,6 +341,50 @@ js::SavedFrame* UnwrapSavedFrame(JSContext* cx, JSPrincipals* principals,
                                  HandleObject obj,
                                  JS::SavedFrameSelfHosted selfHosted,
                                  bool& skippedAsync);
+
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+/*
+ * The external tier's live frames on a context, newest first. The engine's
+ * frame iterators don't include them. A tier frame is above an engine frame
+ * unless the engine frame's activation is newer than the one that was current
+ * when the tier was entered.
+ */
+class MOZ_RAII ExternalTierFrames {
+  JS::RootedVector<JSScript*> scripts_;
+  Vector<uint32_t, 8, TempAllocPolicy> pcOffsets_;
+  Vector<Activation*, 8, TempAllocPolicy> activations_;
+  size_t next_ = 0;
+
+ public:
+  explicit ExternalTierFrames(JSContext* cx)
+      : scripts_(cx), pcOffsets_(cx), activations_(cx) {}
+
+  // Get the frames from the tier. Returns false on OOM, which is reported.
+  [[nodiscard]] bool init(JSContext* cx);
+
+  bool done() const { return next_ == scripts_.length(); }
+  JSScript* script() const { return scripts_[next_]; }
+  jsbytecode* pc() const { return script()->offsetToPC(pcOffsets_[next_]); }
+  Activation* activation() const { return activations_[next_]; }
+  void popFront() { next_++; }
+
+  // Whether the next tier frame is above an engine frame on `act`.
+  bool aboveEngineFrame(JSContext* cx, Activation* act) const;
+};
+
+/*
+ * Get the script and pc of the external tier's innermost frame that isn't
+ * self-hosted and whose principals are subsumed by the current realm's. Sets
+ * `scriptp` to null if there is none or if it is below the engine frame that a
+ * `NonBuiltinFrameIter` found. `iterActivation` is that frame's activation, or
+ * null if the iterator is done. `activationp` receives the activation that was
+ * current when the tier was entered. Doesn't GC.
+ */
+extern void ExternalNonBuiltinFrame(JSContext* cx, Activation* iterActivation,
+                                    MutableHandleScript scriptp,
+                                    jsbytecode** pcp,
+                                    Activation** activationp = nullptr);
+#endif
 
 } /* namespace js */
 
