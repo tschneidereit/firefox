@@ -1493,6 +1493,8 @@ def moz_js_optimize_flags(target, compiler, configured_moz_optimize_flags):
         if target.os == "Android" and compiler.type == "gcc":
             flags += ["-fno-reorder-functions"]
         return flags
+    elif target.kernel == "WASI":
+        return ["-O3"]
     elif target.kernel == "WINNT":
         return ["-O2"]
     else:
