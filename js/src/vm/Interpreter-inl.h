@@ -269,6 +269,13 @@ inline void InitGlobalLexicalOperation(
     if (!IsUninitializedLexical(lexicalEnv->getSlot(prop->slot()))) {
       Watchtower::watchPropertyValueChange<AllowGC::NoGC>(
           cx, lexicalEnv, NameToId(name), value, *prop);
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+      if (cx->externalCompilerHooks() &&
+          cx->externalCompilerHooks()->globalDataStored) {
+        cx->externalCompilerHooks()->globalDataStored(cx, NameToId(name),
+                                                      value.asRawBits());
+      }
+#endif
     }
   } else {
     MOZ_ASSERT(IsUninitializedLexical(lexicalEnv->getSlot(prop->slot())));

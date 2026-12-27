@@ -111,9 +111,9 @@ struct ExternalCompilerHooks {
                       JS::HandleId id, uint8_t flags,
                       js::SharedShape** result);
 
-  // Global object. A property was defined or deleted on a global, a data
-  // property of a global was written, or a global lexical binding now
-  // shadows a same-named global property.
+  // Global bindings. A property was defined or deleted on a global, a data
+  // property of a global or an initialized global lexical binding was written,
+  // or a global lexical binding now shadows a same-named global property.
   void (*globalKeyChanged)(JSContext* cx, JS::PropertyKey id);
   void (*globalDataStored)(JSContext* cx, JS::PropertyKey id,
                            uint64_t valueBits);

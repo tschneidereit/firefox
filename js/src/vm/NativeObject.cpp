@@ -2489,7 +2489,9 @@ static bool NativeSetExistingDataProperty(JSContext* cx,
   if (prop.isDataProperty()) {
     // The common path. Standard data property.
 #ifdef JS_EXTERNAL_COMPILER_HOOKS
-    if (MOZ_UNLIKELY(obj->is<GlobalObject>()) && cx->externalCompilerHooks() &&
+    if (MOZ_UNLIKELY(obj->is<GlobalObject>() ||
+                     obj->is<GlobalLexicalEnvironmentObject>()) &&
+        cx->externalCompilerHooks() &&
         cx->externalCompilerHooks()->globalDataStored) {
       cx->externalCompilerHooks()->globalDataStored(cx, id, v.asRawBits());
     }
