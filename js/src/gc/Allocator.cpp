@@ -104,6 +104,16 @@ MOZ_NEVER_INLINE void* CellAllocator::RetryNurseryAlloc(JSContext* cx,
   if (!cx->suppressGC) {
     cx->runtime()->gc.minorGC(reason);
 
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+    // The minor GC may have requested a major GC. An external tier's code
+    // doesn't check for interrupts, so start it here. It can free |site| if a
+    // JIT script owns it.
+    if (cx->hasPendingInterrupt(InterruptReason::MajorGC)) {
+      site = zone->unknownAllocSite(traceKind);
+      cx->runtime()->gc.gcIfRequested();
+    }
+#endif
+
     // Exceeding gcMaxBytes while tenuring can disable the Nursery.
     if (zone->allocKindInNursery(traceKind)) {
       void* ptr = cx->nursery().allocateCell(site, thingSize, traceKind);
