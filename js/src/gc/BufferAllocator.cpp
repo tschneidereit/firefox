@@ -3520,8 +3520,9 @@ void BufferAllocator::freeLarge(void* alloc) {
 
 bool BufferAllocator::shrinkLarge(LargeBuffer* buffer, size_t newBytes) {
   MOZ_ASSERT(IsLargeAllocSize(newBytes));
-#ifdef XP_WIN
-  // Can't unmap part of a region mapped with VirtualAlloc on Windows.
+#if defined(XP_WIN) || defined(__wasi__)
+  // Can't unmap part of a region mapped with VirtualAlloc on Windows, or
+  // allocated with posix_memalign on WASI.
   //
   // It is possible to decommit the physical pages so we could do that and
   // track virtual size as well as committed size. This would also allow us to
