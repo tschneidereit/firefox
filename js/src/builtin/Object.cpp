@@ -897,7 +897,15 @@ void PlainObjectAssignCache::assertValid() const {
   }
 
   const bool toWasEmpty = toPlain->empty();
-  if (toWasEmpty) {
+  bool canAddInBulk = toWasEmpty;
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  // Reusing a shape adds all properties without calling the external tier's
+  // `shapeForAdd` and `propertyAdded` hooks.
+  if (toPlain->externalWord()) {
+    canAddInBulk = false;
+  }
+#endif
+  if (canAddInBulk) {
     const PlainObjectAssignCache& cache = cx->realm()->plainObjectAssignCache;
     SharedShape* newShape = cache.lookup(toPlain->shape(), fromPlain->shape());
     if (newShape) {
@@ -961,7 +969,7 @@ void PlainObjectAssignCache::assertValid() const {
   // If the |to| object has no properties and the |from| object only has plain
   // enumerable/writable/configurable data properties, try to use its shape or
   // property map.
-  if (toWasEmpty && !hasPropsWithNonDefaultAttrs) {
+  if (canAddInBulk && !hasPropsWithNonDefaultAttrs) {
     CanReuseShape canReuse =
         toPlain->canReuseShapeForNewProperties(fromPlain->shape());
     if (canReuse != CanReuseShape::NoReuse) {
