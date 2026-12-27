@@ -23,6 +23,7 @@
 #include "js/Prefs.h"
 #include "js/Value.h"
 #include "util/DiagnosticAssertions.h"
+#include "util/Memory.h"
 
 /*
  * Allow extra GC poisoning to be enabled in crash-diagnostics and zeal
@@ -174,7 +175,7 @@ static inline void PoisonImpl(void* ptr, uint8_t value, size_t num) {
     mozilla::PodSet(end - byte_count, value, byte_count);
   }
 #else   // !DEBUG
-  memset(ptr, value, num);
+  js_memset_small(ptr, value, num);
 #endif  // !DEBUG
 }
 

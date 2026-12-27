@@ -1049,7 +1049,7 @@ JSObject* js::gc::TenuringTracer::promoteObjectSlow(JSObject* src) {
   // Copy the Cell contents.
   MOZ_ASSERT(OffsetFromChunkStart(src) >= sizeof(ChunkBase));
   MOZ_ASSERT(OffsetToChunkEnd(src) >= srcSize);
-  js_memcpy(dst, src, srcSize);
+  js_memcpy_small(dst, src, srcSize);
 
   // Move the slots and elements, if we need to.
   if (src->is<NativeObject>()) {
@@ -1092,7 +1092,7 @@ inline JSObject* js::gc::TenuringTracer::promotePlainObject(PlainObject* src) {
   // Copy the Cell contents.
   MOZ_ASSERT(OffsetFromChunkStart(src) >= sizeof(ChunkBase));
   MOZ_ASSERT(OffsetToChunkEnd(src) >= srcSize);
-  js_memcpy(dst, src, srcSize);
+  js_memcpy_small(dst, src, srcSize);
 
   // Move the slots and elements.
   promotedSize += moveSlots(dst, src);
@@ -1149,7 +1149,7 @@ size_t js::gc::TenuringTracer::moveElements(NativeObject* dst,
   /* Unlike other objects, Arrays can have fixed elements. */
   if (src->is<ArrayObject>() && nslots <= GetGCKindSlots(dstKind)) {
     dst->as<NativeObject>().setFixedElements();
-    js_memcpy(dst->getElementsHeader(), unshiftedHeader, allocSize);
+    js_memcpy_small(dst->getElementsHeader(), unshiftedHeader, allocSize);
     dst->elements_ += numShifted;
     dst->getElementsHeader()->flags |= ObjectElements::FIXED;
     nursery().setElementsForwardingPointer(srcHeader, dst->getElementsHeader(),
@@ -1435,7 +1435,7 @@ size_t js::gc::TenuringTracer::moveString(JSString* dst, JSString* src,
 
   // Copy the Cell contents.
   MOZ_ASSERT(OffsetToChunkEnd(src) >= size);
-  js_memcpy(dst, src, size);
+  js_memcpy_small(dst, src, size);
 
   if (src->isDependent()) {
     // Special case: if src is a dependent string whose base chain goes through
@@ -1498,7 +1498,7 @@ size_t js::gc::TenuringTracer::moveBigInt(JS::BigInt* dst, JS::BigInt* src,
 
   // Copy the Cell contents.
   MOZ_ASSERT(OffsetToChunkEnd(src) >= size);
-  js_memcpy(dst, src, size);
+  js_memcpy_small(dst, src, size);
 
   MOZ_ASSERT(dst->zone() == src->nurseryZone());
 
@@ -1529,7 +1529,7 @@ size_t js::gc::TenuringTracer::moveGetterSetter(GetterSetter* dst,
 
   // Copy the Cell contents.
   MOZ_ASSERT(OffsetToChunkEnd(src) >= size);
-  js_memcpy(dst, src, size);
+  js_memcpy_small(dst, src, size);
 
   MOZ_ASSERT(dst->zone() == src->nurseryZone());
 
