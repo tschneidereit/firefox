@@ -629,7 +629,8 @@ def generate_cacheirops_header(c_out, yaml_path):
 def read_aot_ics(ic_path):
     ics = ""
     idx = 0
-    for entry in os.scandir(ic_path):
+    # The order of `os.scandir` depends on the file system.
+    for entry in sorted(os.scandir(ic_path), key=lambda e: e.name):
         if entry.is_file() and os.path.basename(entry.path).startswith("IC-"):
             with open(entry.path) as f:
                 content = f.read().strip()
