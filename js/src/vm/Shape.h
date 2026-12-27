@@ -494,6 +494,10 @@ class Shape : public gc::CellWithTenuredGCPointer<gc::TenuredCell, BaseShape> {
     static_assert(KIND_MASK == JS::shadow::Shape::KIND_MASK);
     static_assert(FIXED_SLOTS_SHIFT == JS::shadow::Shape::FIXED_SLOTS_SHIFT);
     static_assert(FIXED_SLOTS_MASK == JS::shadow::Shape::FIXED_SLOTS_MASK);
+    static_assert((PERMUTED_SLOTS_BIT &
+                   (MAP_LENGTH_MASK | (KIND_MASK << KIND_SHIFT) |
+                    FIXED_SLOTS_MASK | SMALL_SLOTSPAN_MASK |
+                    REPLACEABLE_INITIAL_SHAPE_BIT)) == 0);
   }
 };
 
