@@ -230,6 +230,121 @@ static inline size_t OffsetFromAligned(void* region, size_t alignment) {
   return uintptr_t(region) % alignment;
 }
 
+#ifdef __wasi__
+// WebAssembly memory can only grow at its end, so the GC's regions come from
+// growing it, and unmapped regions are kept in a list for reuse. Allocating the
+// regions with posix_memalign would leave a gap of almost |alignment| bytes
+// before each, which halves the usable address space, and require clearing
+// memory that is already zero.
+
+static constexpr size_t WasmPageSize = 64 * 1024;
+
+// The header of an unmapped region. The list is ordered by address, and adjacent
+// regions are merged.
+struct FreeRegion {
+  FreeRegion* next;
+  size_t length;
+
+  uintptr_t start() const { return uintptr_t(this); }
+  // The end of the address space is represented as 0.
+  uintptr_t end() const { return start() + length; }
+};
+static FreeRegion* freeRegions = nullptr;
+
+static void AddFreeRegion(uintptr_t start, size_t length) {
+  MOZ_ASSERT(start && start % sizeof(FreeRegion) == 0);
+  MOZ_ASSERT(length >= sizeof(FreeRegion));
+
+  FreeRegion* prev = nullptr;
+  FreeRegion* next = freeRegions;
+  while (next && next->start() < start) {
+    prev = next;
+    next = next->next;
+  }
+
+  auto* region = reinterpret_cast<FreeRegion*>(start);
+  region->length = length;
+  region->next = next;
+  if (next && region->end() == next->start()) {
+    region->length += next->length;
+    region->next = next->next;
+  }
+  if (!prev) {
+    freeRegions = region;
+  } else if (prev->end() == start) {
+    prev->length += region->length;
+    prev->next = region->next;
+  } else {
+    prev->next = region;
+  }
+}
+
+static void* ReuseFreeRegion(size_t length, size_t alignment) {
+  for (FreeRegion** link = &freeRegions; *link; link = &(*link)->next) {
+    FreeRegion* region = *link;
+    size_t before = (alignment - region->start() % alignment) % alignment;
+    if (region->length < before || region->length - before < length) {
+      continue;
+    }
+
+    uintptr_t start = region->start() + before;
+    size_t after = region->length - before - length;
+    *link = region->next;
+    if (before) {
+      AddFreeRegion(region->start(), before);
+    }
+    if (after) {
+      AddFreeRegion(start + length, after);
+    }
+
+    void* result = reinterpret_cast<void*>(start);
+    memset(result, 0, length);
+    return result;
+  }
+  return nullptr;
+}
+
+static void* GrowMemoryForRegion(size_t length, size_t alignment) {
+  uint64_t end = uint64_t(__builtin_wasm_memory_size(0)) * WasmPageSize;
+  uint64_t start = (end + alignment - 1) / alignment * alignment;
+  uint64_t newEnd =
+      (start + length + WasmPageSize - 1) / WasmPageSize * WasmPageSize;
+  if (newEnd > uint64_t(1) << 32) {
+    return nullptr;
+  }
+  if (__builtin_wasm_memory_grow(0, (newEnd - end) / WasmPageSize) ==
+      size_t(-1)) {
+    return nullptr;
+  }
+
+  if (start != end) {
+    AddFreeRegion(end, start - end);
+  }
+  if (start + length != newEnd) {
+    AddFreeRegion(start + length, newEnd - (start + length));
+  }
+  return reinterpret_cast<void*>(uintptr_t(start));
+}
+
+static void* MapRegion(size_t length, size_t alignment) {
+  if (void* region = ReuseFreeRegion(length, alignment)) {
+    return region;
+  }
+  if (void* region = GrowMemoryForRegion(length, alignment)) {
+    return region;
+  }
+
+  // The memory can't grow, but malloc may have free space. The region is
+  // never passed to |free|.
+  void* region = nullptr;
+  if (posix_memalign(&region, alignment, length)) {
+    return nullptr;
+  }
+  memset(region, 0, length);
+  return region;
+}
+#endif  // __wasi__
+
 template <Commit commit, StallAndRetry retry = StallAndRetry::No>
 static inline void* MapInternal(void* desired, size_t length) {
   void* region = nullptr;
@@ -243,13 +358,7 @@ static inline void* MapInternal(void* desired, size_t length) {
     region = VirtualAlloc(desired, length, flags, DWORD(PageAccess::ReadWrite));
   }
 #elif defined(__wasi__)
-  if (int err = posix_memalign(&region, gc::SystemPageSize(), length)) {
-    MOZ_RELEASE_ASSERT(err == ENOMEM);
-    return nullptr;
-  }
-  if (region) {
-    memset(region, 0, length);
-  }
+  region = MapRegion(length, gc::SystemPageSize());
 #else
   int flags = MAP_PRIVATE | MAP_ANON;
   region = MozTaggedAnonymousMmap(desired, length, int(PageAccess::ReadWrite),
@@ -268,7 +377,7 @@ static inline void UnmapInternal(void* region, size_t length) {
 #ifdef XP_WIN
   MOZ_RELEASE_ASSERT(VirtualFree(region, 0, MEM_RELEASE) != 0);
 #elif defined(__wasi__)
-  free(region);
+  AddFreeRegion(uintptr_t(region), length);
 #else
   if (munmap(region, length)) {
     MOZ_RELEASE_ASSERT(errno == ENOMEM);
@@ -580,15 +689,7 @@ void* MapAlignedPages(size_t length, size_t alignment,
   }
 
 #ifdef __wasi__
-  void* region = nullptr;
-  if (int err = posix_memalign(&region, alignment, length)) {
-    MOZ_ASSERT(err == ENOMEM);
-    (void)err;
-    return nullptr;
-  }
-  MOZ_ASSERT(region != nullptr);
-  memset(region, 0, length);
-  return region;
+  return MapRegion(length, alignment);
 #else
 
 #  ifdef JS_64BIT
