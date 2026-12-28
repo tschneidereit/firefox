@@ -44,6 +44,7 @@ class SharedShape;
 class RegExpShared;
 class RunState;
 class VectorMatchPairs;
+enum class GeneratorResumeKind : uint8_t;
 enum class RegExpRunStatus : int32_t;
 }  // namespace js
 
@@ -222,6 +223,15 @@ extern JS_PUBLIC_API bool ExternalShapeWithPropertyAtSlot(
 extern JS_PUBLIC_API bool ExternalAddPropertyWithShape(
     JSContext* cx, JS::Handle<NativeObject*> obj, SharedShape* newShape,
     uint32_t* slot);
+
+// Resume an async function or async generator from the job queue without the
+// self-hosted function that contains `JSOp::Resume`. Sets `*resumed` to false
+// and returns true if `gen` doesn't belong to the tier or if the caller has to
+// go through the interpreter for a debugger or timer.
+extern bool ExternalResumeAsync(JSContext* cx,
+                                JS::Handle<AbstractGeneratorObject*> gen,
+                                JS::HandleValue arg, GeneratorResumeKind kind,
+                                JS::MutableHandleValue rval, bool* resumed);
 
 }  // namespace js
 

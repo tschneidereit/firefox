@@ -6,9 +6,13 @@
 
 #include "js/ExternalCompilerHooks.h"
 
+#include "js/friend/StackLimits.h"  // js::AutoCheckRecursionLimit
+#include "vm/GeneratorObject.h"
+#include "vm/GeneratorResumeKind.h"
 #include "vm/JSContext.h"
 #include "vm/JSObject.h"
 #include "vm/NativeObject.h"
+#include "vm/Realm.h"
 #include "vm/Runtime.h"
 #include "vm/Shape.h"
 
@@ -119,6 +123,28 @@ JS_PUBLIC_API bool js::ExternalShapeWithPropertyAtSlot(
     uint8_t flags, uint32_t slot, SharedShape** result) {
   return SharedShape::getShapeWithPropertyAtSlot(
       cx, shape, id, PropertyFlags::fromRaw(flags), slot, result);
+}
+
+bool js::ExternalResumeAsync(JSContext* cx,
+                             JS::Handle<AbstractGeneratorObject*> gen,
+                             JS::HandleValue arg, GeneratorResumeKind kind,
+                             JS::MutableHandleValue rval, bool* resumed) {
+  JS::ExternalCompilerHooks* hooks = cx->externalCompilerHooks();
+  *resumed = hooks && hooks->isForeignGenerator &&
+             !cx->realm()->isDebuggee() &&
+             !cx->measuringExecutionTimeEnabled() &&
+             hooks->isForeignGenerator(cx, gen);
+  if (!*resumed) {
+    return true;
+  }
+  MOZ_ASSERT(cx->realm() == gen->nonCCWRealm());
+  AutoCheckRecursionLimit recursion(cx);
+  if (!recursion.check(cx)) {
+    return false;
+  }
+  JS::RootedValue kindVal(cx, JS::Int32Value(int32_t(kind)));
+  return hooks->resumeGenerator(cx, gen, arg, kindVal, rval) ==
+         JS::ExternalEnterStatus::Ok;
 }
 
 JS_PUBLIC_API bool js::ExternalAddPropertyWithShape(

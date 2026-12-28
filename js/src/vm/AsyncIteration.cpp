@@ -5,6 +5,9 @@
 #include "vm/AsyncIteration.h"
 
 #include "builtin/Promise.h"  // js::PromiseHandler, js::CreatePromiseObjectForAsyncGenerator, js::AsyncFromSyncIteratorMethod, js::ResolvePromiseInternal, js::RejectPromiseInternal, js::InternalAsyncGeneratorAwait
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+#  include "js/ExternalCompilerHooks.h"
+#endif
 #include "js/friend/ErrorMessages.h"  // js::GetErrorMessage, JSMSG_*
 #include "js/PropertySpec.h"
 #include "vm/AsyncFunction.h"  // js::AutoAsyncResumeDepth
@@ -1275,7 +1278,21 @@ bool js::AsyncGeneratorThrow(JSContext* cx, unsigned argc, Value* vp) {
     FixedInvokeArgs<1> args(cx);
     args[0].set(resumeArgument);
     RootedValue thisOrRval(cx, ObjectValue(*generator));
-    if (!CallSelfHostedFunction(cx, funName, thisOrRval, args, &thisOrRval)) {
+    bool resumed = false;
+    bool ok = true;
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+    ok = ExternalResumeAsync(cx, generator, resumeArgument,
+                             completionKind == CompletionKind::Normal
+                                 ? GeneratorResumeKind::Next
+                             : completionKind == CompletionKind::Throw
+                                 ? GeneratorResumeKind::Throw
+                                 : GeneratorResumeKind::Return,
+                             &thisOrRval, &resumed);
+#endif
+    if (!resumed) {
+      ok = CallSelfHostedFunction(cx, funName, thisOrRval, args, &thisOrRval);
+    }
+    if (!ok) {
       if (!generator->isClosed()) {
         generator->setClosed(cx);
       }

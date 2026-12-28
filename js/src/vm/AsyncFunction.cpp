@@ -10,6 +10,9 @@
 
 #include "builtin/ModuleObject.h"
 #include "builtin/Promise.h"
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+#  include "js/ExternalCompilerHooks.h"
+#endif
 #include "js/Wrapper.h"
 #include "proxy/DeadObjectProxy.h"
 #include "vm/FunctionFlags.h"  // js::FunctionFlags
@@ -154,8 +157,20 @@ static bool AsyncFunctionResume(JSContext* cx,
   args[0].set(valueOrReason);
   RootedValue generatorOrValue(cx, ObjectValue(*generator));
   MOZ_RELEASE_ASSERT(cx->realm() == generator->nonCCWRealm());
-  if (!CallSelfHostedFunction(cx, funName, generatorOrValue, args,
-                              &generatorOrValue)) {
+  bool resumed = false;
+  bool ok = true;
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  ok = ExternalResumeAsync(cx, generator, valueOrReason,
+                           kind == ResumeKind::Normal
+                               ? GeneratorResumeKind::Next
+                               : GeneratorResumeKind::Throw,
+                           &generatorOrValue, &resumed);
+#endif
+  if (!resumed) {
+    ok = CallSelfHostedFunction(cx, funName, generatorOrValue, args,
+                                &generatorOrValue);
+  }
+  if (!ok) {
     if (!generator->isClosed()) {
       generator->setClosed(cx);
     }
