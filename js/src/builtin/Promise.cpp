@@ -497,7 +497,8 @@ class PromiseDebugInfo : public NativeObject {
   static PromiseDebugInfo* create(JSContext* cx,
                                   Handle<PromiseObject*> promise) {
     Rooted<PromiseDebugInfo*> debugInfo(
-        cx, NewBuiltinClassInstance<PromiseDebugInfo>(cx));
+        cx, NewBuiltinClassInstance<PromiseDebugInfo>(
+                cx, GlobalObjectData::InstanceShape::PromiseDebugInfo));
     if (!debugInfo) {
       return nullptr;
     }
@@ -3281,7 +3282,10 @@ CreatePromiseObjectInternal(JSContext* cx, HandleObject proto /* = nullptr */,
   //             « [[PromiseState]], [[PromiseResult]],
   //               [[PromiseFulfillReactions]], [[PromiseRejectReactions]],
   //               [[PromiseIsHandled]] »).
-  PromiseObject* promise = NewObjectWithClassProto<PromiseObject>(cx, proto);
+  PromiseObject* promise =
+      proto ? NewObjectWithClassProto<PromiseObject>(cx, proto)
+            : NewBuiltinClassInstance<PromiseObject>(
+                  cx, GlobalObjectData::InstanceShape::Promise);
   if (!promise) {
     return nullptr;
   }
@@ -6463,7 +6467,8 @@ static PromiseReactionRecord* NewReactionRecord(
   }
 
   PromiseReactionRecord* reaction =
-      NewBuiltinClassInstance<PromiseReactionRecord>(cx);
+      NewBuiltinClassInstance<PromiseReactionRecord>(
+          cx, GlobalObjectData::InstanceShape::PromiseReactionRecord);
   if (!reaction) {
     return nullptr;
   }

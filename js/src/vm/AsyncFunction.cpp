@@ -258,7 +258,8 @@ AsyncFunctionGeneratorObject* AsyncFunctionGeneratorObject::create(
     return nullptr;
   }
 
-  auto* obj = NewBuiltinClassInstance<AsyncFunctionGeneratorObject>(cx);
+  auto* obj = NewBuiltinClassInstance<AsyncFunctionGeneratorObject>(
+      cx, GlobalObjectData::InstanceShape::AsyncFunctionGenerator);
   if (!obj) {
     return nullptr;
   }

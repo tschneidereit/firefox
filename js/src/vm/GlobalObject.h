@@ -202,6 +202,18 @@ class GlobalObjectData {
   // Shape for RegExpObject with %RegExp.prototype% as proto.
   GCPtr<SharedShape*> regExpShapeWithDefaultProto;
 
+  // Initial shapes of the objects that async code allocates most often.
+  enum class InstanceShape {
+    Promise,
+    PromiseReactionRecord,
+    PromiseDebugInfo,
+    AsyncFunctionGenerator,
+    Limit
+  };
+  mozilla::EnumeratedArray<InstanceShape, GCPtr<SharedShape*>,
+                           size_t(InstanceShape::Limit)>
+      instanceShapes;
+
   // Global state for regular expressions.
   RegExpRealm regExpRealm;
 
@@ -1124,6 +1136,22 @@ class GlobalObject : public NativeObject {
   void setRegExpShapeWithDefaultProto(SharedShape* shape) {
     data().regExpShapeWithDefaultProto = shape;
   }
+
+  // The initial shape for instances of the builtin class `clasp`, to which
+  // `which` belongs.
+  static SharedShape* getInstanceShape(JSContext* cx,
+                                       GlobalObjectData::InstanceShape which,
+                                       const JSClass* clasp) {
+    SharedShape* shape = cx->global()->data().instanceShapes[which];
+    if (MOZ_LIKELY(shape)) {
+      MOZ_ASSERT(shape->getObjectClass() == clasp);
+      return shape;
+    }
+    return createInstanceShape(cx, which, clasp);
+  }
+  static SharedShape* createInstanceShape(JSContext* cx,
+                                          GlobalObjectData::InstanceShape which,
+                                          const JSClass* clasp);
 
   static PropertyIteratorObject* getOrCreateEmptyIterator(JSContext* cx);
 

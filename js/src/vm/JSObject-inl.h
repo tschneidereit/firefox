@@ -482,6 +482,22 @@ inline T* NewBuiltinClassInstance(JSContext* cx) {
   return obj ? &obj->as<T>() : nullptr;
 }
 
+// Like `NewBuiltinClassInstance`, but takes the shape from the global.
+template <typename T>
+inline T* NewBuiltinClassInstance(JSContext* cx,
+                                  GlobalObjectData::InstanceShape which) {
+  Rooted<SharedShape*> shape(
+      cx, GlobalObject::getInstanceShape(cx, which, &T::class_));
+  if (!shape) {
+    return nullptr;
+  }
+  gc::AllocKind kind = gc::GetFinalizedAllocKindForClass(
+      gc::GetGCObjectKind(&T::class_), &T::class_);
+  NativeObject* obj =
+      NativeObject::create(cx, kind, gc::Heap::Default, shape);
+  return obj ? &obj->as<T>() : nullptr;
+}
+
 template <typename T>
 inline T* NewTenuredBuiltinClassInstance(JSContext* cx) {
   JSObject* obj = NewBuiltinClassInstance(cx, &T::class_, TenuredObject);

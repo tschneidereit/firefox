@@ -1055,6 +1055,25 @@ GlobalObjectData::GlobalObjectData(Zone* zone) {}
 
 GlobalObjectData::~GlobalObjectData() = default;
 
+/* static */
+SharedShape* GlobalObject::createInstanceShape(
+    JSContext* cx, GlobalObjectData::InstanceShape which,
+    const JSClass* clasp) {
+  JSProtoKey key = JSCLASS_CACHED_PROTO_KEY(clasp);
+  JSObject* proto =
+      getOrCreatePrototype(cx, key == JSProto_Null ? JSProto_Object : key);
+  if (!proto) {
+    return nullptr;
+  }
+  SharedShape* shape = SharedShape::getInitialShape(
+      cx, clasp, cx->realm(), TaggedProto(proto), gc::GetGCObjectKind(clasp));
+  if (!shape) {
+    return nullptr;
+  }
+  cx->global()->data().instanceShapes[which].init(shape);
+  return shape;
+}
+
 void GlobalObjectData::trace(JSTracer* trc, GlobalObject* global) {
   for (auto& ctorWithProto : builtinConstructors) {
     TraceEdge(trc, &ctorWithProto.constructor, "global-builtin-ctor");
@@ -1091,6 +1110,9 @@ void GlobalObjectData::trace(JSTracer* trc, GlobalObject* global) {
   TraceEdge(trc, &boundFunctionShapeWithDefaultProto,
             "global-bound-function-shape");
   TraceEdge(trc, &regExpShapeWithDefaultProto, "global-regexp-shape");
+  for (auto& shape : instanceShapes) {
+    TraceEdge(trc, &shape, "global-instance-shape");
+  }
 
   regExpRealm.trace(trc);
 
