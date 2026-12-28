@@ -1225,7 +1225,13 @@ bool js::ReportIncompatibleSelfHostedMethod(
   };
 
   ScriptFrameIter iter(cx);
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  // An external tier's code can call this without any frame of the engine. It
+  // reports the error itself if this returns false without an exception.
+  MOZ_ASSERT_IF(!iter.done(), iter.isFunctionFrame());
+#else
   MOZ_ASSERT(iter.isFunctionFrame());
+#endif
 
   while (!iter.done()) {
     MOZ_ASSERT(iter.callee(cx)->isSelfHostedOrIntrinsic());
@@ -1252,7 +1258,9 @@ bool js::ReportIncompatibleSelfHostedMethod(
     ++iter;
   }
 
+#ifndef JS_EXTERNAL_COMPILER_HOOKS
   MOZ_ASSERT_UNREACHABLE("How did we not find a useful self-hosted frame?");
+#endif
   return false;
 }
 

@@ -407,7 +407,9 @@ ArgumentsObject* ArgumentsObject::createForIon(JSContext* cx,
 ArgumentsObject* ArgumentsObject::createFromValueArray(
     JSContext* cx, HandleValueArray argsArray, HandleFunction callee,
     HandleObject scopeChain, uint32_t numActuals) {
+#ifndef JS_EXTERNAL_COMPILER_HOOKS
   MOZ_ASSERT(numActuals <= MaxInlinedArgs);
+#endif
   RootedObject callObj(
       cx, scopeChain->is<CallObject>() ? scopeChain.get() : nullptr);
   CopyInlinedArgs copy(argsArray, callObj, callee);
