@@ -482,6 +482,18 @@ class PromiseDebugInfo : public NativeObject {
 
  public:
   static const JSClass class_;
+
+  // Only the debugger reads these times. On WASI, where reading the clock is a
+  // call to the host, they are 0 if the realm has no debugger.
+  static double timestamp(JSContext* cx) {
+#ifdef __wasi__
+    if (!cx->realm()->isDebuggee()) {
+      return 0;
+    }
+#endif
+    return MillisecondsSinceStartup();
+  }
+
   static PromiseDebugInfo* create(JSContext* cx,
                                   Handle<PromiseObject*> promise) {
     Rooted<PromiseDebugInfo*> debugInfo(
@@ -497,8 +509,7 @@ class PromiseDebugInfo : public NativeObject {
     }
     debugInfo->setFixedSlot(Slot_AllocationSite, ObjectOrNullValue(stack));
     debugInfo->setFixedSlot(Slot_ResolutionSite, NullValue());
-    debugInfo->setFixedSlot(Slot_AllocationTime,
-                            DoubleValue(MillisecondsSinceStartup()));
+    debugInfo->setFixedSlot(Slot_AllocationTime, DoubleValue(timestamp(cx)));
     debugInfo->setFixedSlot(Slot_ResolutionTime, NumberValue(0));
     promise->setFixedSlot(PromiseSlot_DebugInfo, ObjectValue(*debugInfo));
 
@@ -613,8 +624,11 @@ class PromiseDebugInfo : public NativeObject {
     }
 
     debugInfo->setFixedSlot(Slot_ResolutionSite, ObjectOrNullValue(stack));
-    debugInfo->setFixedSlot(Slot_ResolutionTime,
-                            DoubleValue(MillisecondsSinceStartup()));
+    double time = timestamp(cx);
+    debugInfo->setFixedSlot(Slot_ResolutionTime, DoubleValue(time));
+    if (debugInfo->allocationTime() == 0) {
+      debugInfo->setFixedSlot(Slot_AllocationTime, DoubleValue(time));
+    }
   }
 
 #if defined(DEBUG) || defined(JS_JITSPEW)
