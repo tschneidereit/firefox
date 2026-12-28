@@ -6916,6 +6916,27 @@ template <typename T>
               PromiseReactionRecord*>
       roots(cx);
 
+  RootedField<Value, 2> onFulfilledValue(roots,
+                                         Int32Value(int32_t(onFulfilled)));
+  RootedField<Value, 3> onRejectedValue(roots, Int32Value(int32_t(onRejected)));
+  RootedField<PromiseCapability, 4> resultCapability(roots);
+  RootedField<PromiseReactionRecord*, 5> reaction(roots);
+
+  // The promise that step 2 makes for a primitive value is already fulfilled,
+  // and only a debugger could see it. Enqueue the reaction without it.
+  if (!value.isObject() && !cx->realm()->isDebuggee()) {
+    resultCapability.promise().set(resultPromise);
+    reaction = NewReactionRecord(cx, resultCapability, onFulfilledValue,
+                                 onRejectedValue,
+                                 HostDefinedDataObjectOption::OptimizeOut);
+    if (!reaction) {
+      return false;
+    }
+    extraStep(reaction);
+    return EnqueuePromiseReactionJob(cx, reaction, value,
+                                     JS::PromiseState::Fulfilled);
+  }
+
   // Step 2. Let promise be ? PromiseResolve(%Promise%, value).
   RootedField<JSObject*, 0> promise(
       roots, PromiseObject::unforgeableResolve(cx, value));
@@ -6935,10 +6956,6 @@ template <typename T>
   // Steps 3-6 for creating onFulfilled/onRejected are done by caller.
 
   // Step 7. Perform ! PerformPromiseThen(promise, onFulfilled, onRejected).
-  RootedField<Value, 2> onFulfilledValue(roots,
-                                         Int32Value(int32_t(onFulfilled)));
-  RootedField<Value, 3> onRejectedValue(roots, Int32Value(int32_t(onRejected)));
-  RootedField<PromiseCapability, 4> resultCapability(roots);
   resultCapability.promise().set(resultPromise);
 
   auto hostDefinedDataObjectOption =
@@ -6946,9 +6963,8 @@ template <typename T>
           ? HostDefinedDataObjectOption::Allocate
           : HostDefinedDataObjectOption::OptimizeOut;
 
-  RootedField<PromiseReactionRecord*, 5> reaction(
-      roots, NewReactionRecord(cx, resultCapability, onFulfilledValue,
-                               onRejectedValue, hostDefinedDataObjectOption));
+  reaction = NewReactionRecord(cx, resultCapability, onFulfilledValue,
+                               onRejectedValue, hostDefinedDataObjectOption);
   if (!reaction) {
     return false;
   }
