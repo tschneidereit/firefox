@@ -907,10 +907,11 @@ void InternalJobQueue::runJobs(JSContext* cx) {
         JS::JobQueueIsEmpty(cx);
       }
 
-      if (!JS::GetExecutionGlobalFromJSMicroTask(job)) {
+      JSObject* global = JS::GetExecutionGlobalFromJSMicroTask(job);
+      if (!global) {
         continue;
       }
-      AutoRealm ar(cx, JS::GetExecutionGlobalFromJSMicroTask(job));
+      AutoRealm ar(cx, global);
       {
         if (!JS::RunJSMicroTask(cx, job)) {
           // Nothing we can do about uncatchable exceptions.

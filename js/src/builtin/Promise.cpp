@@ -8520,6 +8520,18 @@ void PromiseObject::dumpOwnStringContent(js::GenericPrinter& out) const {}
   return true;
 }
 
+// Like `UncheckedUnwrap`, but sets `*dead` if the result is a dead wrapper.
+static MOZ_ALWAYS_INLINE JSObject* UnwrapMicroTaskObject(JSObject* obj,
+                                                         bool* dead) {
+  *dead = false;
+  if (MOZ_LIKELY(!obj->is<ProxyObject>())) {
+    return obj;
+  }
+  obj = UncheckedUnwrap(obj);
+  *dead = JS_IsDeadWrapper(obj);
+  return obj;
+}
+
 JS_PUBLIC_API bool JS::RunJSMicroTask(JSContext* cx,
                                       Handle<JS::JSMicroTask*> entry) {
 #ifdef DEBUG
@@ -8528,8 +8540,9 @@ JS_PUBLIC_API bool JS::RunJSMicroTask(JSContext* cx,
 #endif
 
   RootedObject task(cx, entry);
-  RootedObject unwrappedTask(cx, UncheckedUnwrap(entry));
-  if (JS_IsDeadWrapper(unwrappedTask)) {
+  bool dead;
+  RootedObject unwrappedTask(cx, UnwrapMicroTaskObject(entry, &dead));
+  if (dead) {
     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr, JSMSG_DEAD_OBJECT);
     return false;
   }
@@ -8656,8 +8669,9 @@ JS_PUBLIC_API bool JS::MaybeGetHostDefinedDataFromJSMicroTask(
 
 JS_PUBLIC_API JSObject* JS::GetExecutionGlobalFromJSMicroTask(
     JS::JSMicroTask* entry) {
-  JSObject* unwrapped = UncheckedUnwrap(entry);
-  if (JS_IsDeadWrapper(unwrapped)) {
+  bool dead;
+  JSObject* unwrapped = UnwrapMicroTaskObject(entry, &dead);
+  if (dead) {
     return nullptr;
   }
 
@@ -8666,9 +8680,9 @@ JS_PUBLIC_API JSObject* JS::GetExecutionGlobalFromJSMicroTask(
     JSObject* enqueueGlobalRepresentative =
         unwrapped->as<PromiseReactionRecord>().enqueueGlobalRepresentative();
     JSObject* unwrappedRepresentative =
-        UncheckedUnwrap(enqueueGlobalRepresentative);
+        UnwrapMicroTaskObject(enqueueGlobalRepresentative, &dead);
 
-    if (JS_IsDeadWrapper(unwrappedRepresentative)) {
+    if (dead) {
       return nullptr;
     }
 
