@@ -384,6 +384,16 @@ extern void ExternalNonBuiltinFrame(JSContext* cx, Activation* iterActivation,
                                     MutableHandleScript scriptp,
                                     jsbytecode** pcp,
                                     Activation** activationp = nullptr);
+
+/*
+ * Get the script and pc of the newest frame (`skip` = 0) or of its caller
+ * (`skip` = 1), counting the engine's and the external tier's frames. Sets
+ * `scriptp` to null if the frame has no script, or if neither it nor a newer
+ * frame is the external tier's. Doesn't GC.
+ */
+extern void ExternalOrEngineFrame(JSContext* cx, unsigned skip,
+                                  MutableHandleScript scriptp,
+                                  jsbytecode** pcp);
 #endif
 
 } /* namespace js */

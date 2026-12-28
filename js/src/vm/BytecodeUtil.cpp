@@ -53,6 +53,7 @@
 #include "vm/JSScript.h"
 #include "vm/Opcodes.h"
 #include "vm/Realm.h"
+#include "vm/SavedStacks.h"  // js::ExternalOrEngineFrame
 #include "vm/Shape.h"
 #include "vm/ToSource.h"         // js::ValueToSource
 #include "vm/TypeofEqOperand.h"  // TypeofEqOperand
@@ -2365,6 +2366,100 @@ static bool FindStartPC(JSContext* cx, const FrameIter& iter,
   return true;
 }
 
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+static bool IsPrimitiveLiteral(JSOp op) {
+  switch (op) {
+    case JSOp::Zero:
+    case JSOp::One:
+    case JSOp::Int8:
+    case JSOp::Uint16:
+    case JSOp::Uint24:
+    case JSOp::Int32:
+    case JSOp::Double:
+    case JSOp::BigInt:
+    case JSOp::String:
+    case JSOp::Null:
+    case JSOp::Undefined:
+    case JSOp::True:
+    case JSOp::False:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The operand of the op at `pc` that an error about `v` is about, as a negative
+// stack index, or JSDVG_IGNORE_STACK if that isn't certain. For a frame of the
+// external tier, this replaces the search of the stack for `v`, because the
+// values of its operands are unknown.
+static int OperandForExternalFrame(const BytecodeParser& parser, jsbytecode* pc,
+                                   HandleValue v) {
+  switch (JSOp(*pc)) {
+    case JSOp::GetProp:
+    case JSOp::DelProp:
+    case JSOp::StrictDelProp:
+      return v.isNullOrUndefined() ? -1 : JSDVG_IGNORE_STACK;
+    case JSOp::GetElem:
+    case JSOp::DelElem:
+    case JSOp::StrictDelElem:
+    case JSOp::SetProp:
+    case JSOp::StrictSetProp:
+      return v.isNullOrUndefined() ? -2 : JSDVG_IGNORE_STACK;
+    case JSOp::SetElem:
+    case JSOp::StrictSetElem:
+      return v.isNullOrUndefined() ? -3 : JSDVG_IGNORE_STACK;
+    case JSOp::CheckObjCoercible:
+      return -1;
+
+    case JSOp::Instanceof:
+    // Conversions of an object to a primitive value.
+    case JSOp::Pos:
+    case JSOp::Neg:
+    case JSOp::BitNot:
+    case JSOp::Inc:
+    case JSOp::Dec:
+    case JSOp::ToNumeric:
+    case JSOp::ToString:
+    case JSOp::ToPropertyKey:
+      return v.isObject() ? -1 : JSDVG_IGNORE_STACK;
+    case JSOp::Add:
+    case JSOp::Sub:
+    case JSOp::Mul:
+    case JSOp::Div:
+    case JSOp::Mod:
+    case JSOp::Pow:
+    case JSOp::BitAnd:
+    case JSOp::BitOr:
+    case JSOp::BitXor:
+    case JSOp::Lsh:
+    case JSOp::Rsh:
+    case JSOp::Ursh:
+    case JSOp::Eq:
+    case JSOp::Ne:
+    case JSOp::Lt:
+    case JSOp::Le:
+    case JSOp::Gt:
+    case JSOp::Ge: {
+      if (!v.isObject()) {
+        return JSDVG_IGNORE_STACK;
+      }
+      uint8_t defIndex;
+      jsbytecode* rhs = parser.pcForStackOperand(pc, -1, &defIndex);
+      jsbytecode* lhs = parser.pcForStackOperand(pc, -2, &defIndex);
+      if (rhs && IsPrimitiveLiteral(JSOp(*rhs))) {
+        return -2;
+      }
+      if (lhs && IsPrimitiveLiteral(JSOp(*lhs))) {
+        return -1;
+      }
+      return JSDVG_IGNORE_STACK;
+    }
+    default:
+      return JSDVG_IGNORE_STACK;
+  }
+}
+#endif
+
 static bool DecompileExpressionFromStack(JSContext* cx, int spindex,
                                          int skipStackHits, HandleValue v,
                                          UniqueChars* res) {
@@ -2387,30 +2482,57 @@ static bool DecompileExpressionFromStack(JSContext* cx, int spindex,
   }
 
   FrameIter frameIter(cx);
+  RootedScript script(cx);
+  jsbytecode* valuepc = nullptr;
+  bool isExternal = false;
 
-  if (frameIter.done() || !frameIter.hasScript() ||
-      frameIter.realm() != cx->realm() || frameIter.inPrologue()) {
-    return true;
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  ExternalOrEngineFrame(cx, 0, &script, &valuepc);
+  if (script) {
+    isExternal = true;
+    if (script->realm() != cx->realm()) {
+      return true;
+    }
   }
+#endif
 
-  /*
-   * FIXME: Fall back if iter.isIon(), since the stack snapshot may be for the
-   * previous pc (see bug 831120).
-   */
-  if (frameIter.isIon()) {
-    return true;
+  if (!isExternal) {
+    if (frameIter.done() || !frameIter.hasScript() ||
+        frameIter.realm() != cx->realm() || frameIter.inPrologue()) {
+      return true;
+    }
+
+    /*
+     * FIXME: Fall back if iter.isIon(), since the stack snapshot may be for the
+     * previous pc (see bug 831120).
+     */
+    if (frameIter.isIon()) {
+      return true;
+    }
+
+    script = frameIter.script();
+    valuepc = frameIter.pc();
   }
-
-  RootedScript script(cx, frameIter.script());
-  jsbytecode* valuepc = frameIter.pc();
 
   MOZ_ASSERT(script->containsPC(valuepc));
 
   LifoAllocScope allocScope(&cx->tempLifoAlloc());
-  BytecodeParser parser(cx, allocScope.alloc(), frameIter.script());
+  BytecodeParser parser(cx, allocScope.alloc(), script);
   if (!parser.parse()) {
     return false;
   }
+
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  if (isExternal) {
+    int depth = int(parser.stackDepthAtPC(valuepc));
+    if (spindex == JSDVG_SEARCH_STACK || spindex + depth < 0) {
+      spindex = OperandForExternalFrame(parser, valuepc, v);
+      if (spindex == JSDVG_IGNORE_STACK || spindex + depth < 0) {
+        return true;
+      }
+    }
+  }
+#endif
 
   uint8_t defIndex;
   if (!FindStartPC(cx, frameIter, parser, spindex, skipStackHits, v, &valuepc,
@@ -2476,12 +2598,23 @@ static bool DecompileArgumentFromStack(JSContext* cx, int formalIndex,
    * called the intrinsic.
    */
   FrameIter frameIter(cx);
+  RootedScript script(cx);
+  jsbytecode* current = nullptr;
 #ifdef JS_EXTERNAL_COMPILER_HOOKS
-  // An external tier's frames are invisible to FrameIter, so the expected
-  // frame may be missing entirely; fall back to no decompiled name rather
-  // than walking some unrelated frame.
-  if (frameIter.done() || !frameIter.hasScript() ||
-      !frameIter.script()->selfHosted()) {
+  RootedScript builtin(cx);
+  ExternalOrEngineFrame(cx, 0, &builtin, &current);
+  ExternalOrEngineFrame(cx, 1, &script, &current);
+  if (script) {
+    // One of the two frames is the external tier's.
+    if (!builtin && !frameIter.done() && frameIter.hasScript()) {
+      builtin = frameIter.script();
+    }
+    if (!builtin || !builtin->selfHosted() || script->selfHosted() ||
+        script->realm() != cx->realm()) {
+      return true;
+    }
+  } else if (builtin || frameIter.done() || !frameIter.hasScript() ||
+             !frameIter.script()->selfHosted()) {
     return true;
   }
 #else
@@ -2489,18 +2622,20 @@ static bool DecompileArgumentFromStack(JSContext* cx, int formalIndex,
   MOZ_ASSERT(frameIter.script()->selfHosted());
 #endif
 
-  /*
-   * Get the second-to-top frame, the non-self-hosted caller of the builtin
-   * that called the intrinsic.
-   */
-  ++frameIter;
-  if (frameIter.done() || !frameIter.hasScript() ||
-      frameIter.script()->selfHosted() || frameIter.realm() != cx->realm()) {
-    return true;
-  }
+  if (!script) {
+    /*
+     * Get the second-to-top frame, the non-self-hosted caller of the builtin
+     * that called the intrinsic.
+     */
+    ++frameIter;
+    if (frameIter.done() || !frameIter.hasScript() ||
+        frameIter.script()->selfHosted() || frameIter.realm() != cx->realm()) {
+      return true;
+    }
 
-  RootedScript script(cx, frameIter.script());
-  jsbytecode* current = frameIter.pc();
+    script = frameIter.script();
+    current = frameIter.pc();
+  }
 
   MOZ_ASSERT(script->containsPC(current));
 

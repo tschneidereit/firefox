@@ -42,6 +42,7 @@
 #include "vm/FrameIter.h"  // js::{,NonBuiltin}FrameIter
 #include "vm/JSContext.h"
 #include "vm/Realm.h"
+#include "vm/SavedStacks.h"  // js::ExternalNonBuiltinFrame
 
 using mozilla::AsciiAlphanumericToNumber;
 using mozilla::AssertedCast;
@@ -1479,6 +1480,20 @@ bool TokenStreamAnyChars::fillExceptingContext(ErrorMetadata* err,
       NonBuiltinFrameIter iter(maybeCx,
                                FrameIter::FOLLOW_DEBUGGER_EVAL_PREV_LINK,
                                maybeCx->realm()->principals());
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+      JS::Rooted<JSScript*> tierScript(maybeCx);
+      jsbytecode* tierPc = nullptr;
+      ExternalNonBuiltinFrame(maybeCx,
+                              iter.done() ? nullptr : iter.activation(),
+                              &tierScript, &tierPc);
+      if (tierScript && tierScript->filename()) {
+        err->filename = JS::ConstUTF8CharsZ(tierScript->filename());
+        JS::LimitedColumnNumberOneOrigin column;
+        err->lineNumber = PCToLineNumber(tierScript, tierPc, &column);
+        err->columnNumber = JS::ColumnNumberOneOrigin(column.oneOriginValue());
+        return false;
+      }
+#endif
       if (!iter.done() && iter.filename()) {
         err->filename = JS::ConstUTF8CharsZ(iter.filename());
         JS::TaggedColumnNumberOneOrigin columnNumber;

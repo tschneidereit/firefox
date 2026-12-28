@@ -1517,6 +1517,60 @@ void ExternalNonBuiltinFrame(JSContext* cx, Activation* iterActivation,
     }
   }
 }
+
+void ExternalOrEngineFrame(JSContext* cx, unsigned skip,
+                           MutableHandleScript scriptp, jsbytecode** pcp) {
+  MOZ_ASSERT(skip <= 1);
+  scriptp.set(nullptr);
+  JS::ExternalCompilerHooks* hooks = cx->externalCompilerHooks();
+  if (!hooks || !hooks->forEachFrame) {
+    return;
+  }
+  struct Closure {
+    JS::ExternalTierFrame frames[2] = {};
+    unsigned count = 0;
+    unsigned wanted;
+  } closure;
+  closure.wanted = skip + 1;
+  JS::AutoAssertNoGC nogc(cx);
+  hooks->forEachFrame(
+      cx,
+      [](void* data, const JS::ExternalTierFrame& f) -> bool {
+        auto* c = static_cast<Closure*>(data);
+        c->frames[c->count++] = f;
+        return c->count < c->wanted;
+      },
+      &closure);
+
+  FrameIter iter(cx);
+  unsigned tier = 0;
+  for (unsigned i = 0;; i++) {
+    bool isTier = tier < closure.count &&
+                  TierFrameAbove(cx, closure.frames[tier].activation,
+                                 iter.done() ? nullptr : iter.activation());
+    if (i == skip) {
+      if (isTier) {
+        const JS::ExternalTierFrame& f = closure.frames[tier];
+        if (f.script && f.pcOffset < f.script->length()) {
+          scriptp.set(f.script);
+          *pcp = f.script->offsetToPC(f.pcOffset);
+        }
+      } else if (tier && !iter.done() && iter.hasScript() &&
+                 !iter.inPrologue()) {
+        scriptp.set(iter.script());
+        *pcp = iter.pc();
+      }
+      return;
+    }
+    if (isTier) {
+      tier++;
+    } else if (iter.done()) {
+      return;
+    } else {
+      ++iter;
+    }
+  }
+}
 #endif
 
 bool SavedStacks::insertFrames(JSContext* cx, MutableHandle<SavedFrame*> frame,
