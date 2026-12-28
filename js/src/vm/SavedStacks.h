@@ -8,8 +8,12 @@
 #include "mozilla/Attributes.h"
 #include "mozilla/FastBernoulliTrial.h"
 #include "mozilla/Maybe.h"
+#include "mozilla/UniquePtr.h"
 
 #include "js/ColumnNumber.h"  // JS::TaggedColumnNumberOneOrigin
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+#  include "js/ExternalCompilerHooks.h"
+#endif
 #include "js/GCVector.h"
 #include "js/HashTable.h"
 #include "js/Stack.h"
@@ -231,6 +235,33 @@ class SavedStacks {
                                     Handle<SavedFrame::Lookup> lookup);
   void setSamplingProbability(double probability);
 
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  // Memoizes the saved frame of a tier frame by its parent, script and pc, and
+  // the result of `adoptAsyncStack` with the cause "async" by its argument. The
+  // latter has no script. Entries are weak and dropped by each `traceWeak`.
+  struct TierFrameMemo {
+    SavedFrame* parent;
+    JSScript* script;
+    uint32_t pcOffset;
+    SavedFrame* frame;
+  };
+  static constexpr size_t TierFrameMemoSizeLog2 = 10;
+  static constexpr size_t TierFrameMemoSize = size_t(1)
+                                              << TierFrameMemoSizeLog2;
+  mozilla::UniquePtr<TierFrameMemo[], JS::FreePolicy> tierFrameMemo;
+
+  TierFrameMemo* tierFrameMemoEntry(SavedFrame* parent, JSScript* script,
+                                    uint32_t pcOffset);
+  [[nodiscard]] bool adoptTierAsyncStack(JSContext* cx,
+                                         MutableHandle<SavedFrame*> asyncStack,
+                                         const char* asyncCause);
+  // Captures the stack if it consists of tier frames in the current realm only.
+  // Sets `handled` to false if it doesn't.
+  [[nodiscard]] bool saveTierStack(JSContext* cx,
+                                   MutableHandle<SavedFrame*> frame,
+                                   bool* handled);
+#endif
+
   // Cache for memoizing PCToLineNumber lookups.
 
   struct PCKey {
@@ -349,23 +380,28 @@ js::SavedFrame* UnwrapSavedFrame(JSContext* cx, JSPrincipals* principals,
  * unless the engine frame's activation is newer than the one that was current
  * when the tier was entered.
  */
-class MOZ_RAII ExternalTierFrames {
-  JS::RootedVector<JSScript*> scripts_;
-  Vector<uint32_t, 8, TempAllocPolicy> pcOffsets_;
-  Vector<Activation*, 8, TempAllocPolicy> activations_;
+class MOZ_RAII ExternalTierFrames : private JS::CustomAutoRooter {
+  Vector<JS::ExternalTierFrame, 64, TempAllocPolicy> frames_;
   size_t next_ = 0;
+
+  void trace(JSTracer* trc) override;
 
  public:
   explicit ExternalTierFrames(JSContext* cx)
-      : scripts_(cx), pcOffsets_(cx), activations_(cx) {}
+      : JS::CustomAutoRooter(cx), frames_(cx) {}
 
   // Get the frames from the tier. Returns false on OOM, which is reported.
   [[nodiscard]] bool init(JSContext* cx);
 
-  bool done() const { return next_ == scripts_.length(); }
-  JSScript* script() const { return scripts_[next_]; }
-  jsbytecode* pc() const { return script()->offsetToPC(pcOffsets_[next_]); }
-  Activation* activation() const { return activations_[next_]; }
+  size_t length() const { return frames_.length(); }
+  const JS::ExternalTierFrame& operator[](size_t i) const { return frames_[i]; }
+
+  bool done() const { return next_ == frames_.length(); }
+  bool isLast() const { return next_ + 1 == frames_.length(); }
+  const JS::ExternalTierFrame& front() const { return frames_[next_]; }
+  JSScript* script() const { return front().script; }
+  jsbytecode* pc() const { return script()->offsetToPC(front().pcOffset); }
+  Activation* activation() const { return front().activation; }
   void popFront() { next_++; }
 
   // Whether the next tier frame is above an engine frame on `act`.

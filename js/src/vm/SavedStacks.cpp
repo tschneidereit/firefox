@@ -15,6 +15,7 @@
 #include "builtin/Number.h"
 #include "gc/GCContext.h"
 #include "gc/HashUtil.h"
+#include "gc/Tracer.h"
 #include "js/CharacterEncoding.h"
 #include "js/ColumnNumber.h"  // JS::LimitedColumnNumberOneOrigin, JS::TaggedColumnNumberOneOrigin
 #include "js/ErrorReport.h"           // JSErrorBase
@@ -1366,13 +1367,21 @@ bool SavedStacks::copyAsyncStack(JSContext* cx, HandleObject asyncStack,
 void SavedStacks::traceWeak(JSTracer* trc) {
   frames.traceWeak(trc);
   pcLocationMap.traceWeak(trc);
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  tierFrameMemo = nullptr;
+#endif
 }
 
 void SavedStacks::trace(JSTracer* trc) { pcLocationMap.trace(trc); }
 
 uint32_t SavedStacks::count() { return frames.count(); }
 
-void SavedStacks::clear() { frames.clear(); }
+void SavedStacks::clear() {
+  frames.clear();
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  tierFrameMemo = nullptr;
+#endif
+}
 
 size_t SavedStacks::sizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf) {
   return frames.shallowSizeOfExcludingThis(mallocSizeOf) +
@@ -1429,13 +1438,132 @@ bool ExternalTierFrames::init(JSContext* cx) {
         if (!f.script || f.pcOffset >= f.script->length()) {
           return true;
         }
-        c->ok = c->self->scripts_.append(f.script) &&
-                c->self->pcOffsets_.append(f.pcOffset) &&
-                c->self->activations_.append(f.activation);
+        c->ok = c->self->frames_.append(f);
         return c->ok;
       },
       &closure);
   return closure.ok;
+}
+
+void ExternalTierFrames::trace(JSTracer* trc) {
+  for (JS::ExternalTierFrame& f : frames_) {
+    TraceRoot(trc, &f.script, "ExternalTierFrames script");
+    if (f.asyncStack) {
+      TraceRoot(trc, &f.asyncStack, "ExternalTierFrames asyncStack");
+    }
+  }
+}
+
+SavedStacks::TierFrameMemo* SavedStacks::tierFrameMemoEntry(
+    SavedFrame* parent, JSScript* script, uint32_t pcOffset) {
+  if (!tierFrameMemo) {
+    tierFrameMemo.reset(js_pod_calloc<TierFrameMemo>(TierFrameMemoSize));
+    if (!tierFrameMemo) {
+      return nullptr;
+    }
+  }
+  HashNumber hash = mozilla::HashGeneric(parent, script, pcOffset);
+  return &tierFrameMemo[mozilla::ScrambleHashCode(hash) >>
+                        (mozilla::kHashNumberBits - TierFrameMemoSizeLog2)];
+}
+
+bool SavedStacks::adoptTierAsyncStack(JSContext* cx,
+                                      MutableHandle<SavedFrame*> asyncStack,
+                                      const char* asyncCause) {
+  bool memoize = strcmp(asyncCause, "async") == 0;
+  Rooted<SavedFrame*> original(cx, asyncStack);
+  if (memoize) {
+    TierFrameMemo* memo = tierFrameMemoEntry(original, nullptr, 0);
+    if (memo && memo->frame && memo->parent == original && !memo->script) {
+      gc::ReadBarrier(memo->frame);
+      asyncStack.set(memo->frame);
+      return true;
+    }
+  }
+  Rooted<JSAtom*> cause(cx,
+                        AtomizeUTF8Chars(cx, asyncCause, strlen(asyncCause)));
+  if (!cause || !adoptAsyncStack(cx, asyncStack, cause, Nothing())) {
+    return false;
+  }
+  if (memoize) {
+    if (TierFrameMemo* memo = tierFrameMemoEntry(original, nullptr, 0)) {
+      *memo = {original, nullptr, 0, asyncStack};
+    }
+  }
+  return true;
+}
+
+bool SavedStacks::saveTierStack(JSContext* cx, MutableHandle<SavedFrame*> frame,
+                                bool* handled) {
+  *handled = false;
+  if (cx->activation()) {
+    return true;
+  }
+  ExternalTierFrames tier(cx);
+  if (!tier.init(cx)) {
+    return false;
+  }
+
+  size_t length = tier.length();
+  Rooted<SavedFrame*> parent(cx);
+  for (size_t i = 0; i < tier.length(); i++) {
+    const JS::ExternalTierFrame& f = tier[i];
+    if (f.script->realm() != cx->realm()) {
+      return true;
+    }
+    if (f.asyncStack && (f.asyncCallIsExplicit || i + 1 == tier.length())) {
+      if (f.asyncStack->realm() != cx->realm()) {
+        return true;
+      }
+      parent = f.asyncStack;
+      if (!adoptTierAsyncStack(cx, &parent, f.asyncCause)) {
+        return false;
+      }
+      length = i + 1;
+      break;
+    }
+  }
+
+  Rooted<LocationValue> location(cx);
+  RootedScript script(cx);
+  for (size_t i = length; i != 0; i--) {
+    uint32_t pcOffset = tier[i - 1].pcOffset;
+    TierFrameMemo* memo =
+        tierFrameMemoEntry(parent, tier[i - 1].script, pcOffset);
+    if (memo && memo->frame && memo->script == tier[i - 1].script &&
+        memo->parent == parent && memo->pcOffset == pcOffset) {
+      gc::ReadBarrier(memo->frame);
+      parent = memo->frame;
+      continue;
+    }
+
+    script = tier[i - 1].script;
+    if (!getLocation(cx, script, script->offsetToPC(pcOffset), &location)) {
+      return false;
+    }
+    Rooted<SavedFrame::Lookup> lookup(
+        cx, SavedFrame::Lookup(
+                location.source(), location.sourceId(), location.line(),
+                location.column(),
+                script->function() ? script->function()->fullDisplayAtom()
+                                   : nullptr,
+                nullptr, parent, script->realm()->principals(),
+                script->mutedErrors()));
+    SavedFrame* saved = getOrCreateSavedFrame(cx, lookup);
+    if (!saved) {
+      return false;
+    }
+    // A GC can have dropped the table.
+    memo = tierFrameMemoEntry(parent, script, pcOffset);
+    if (memo) {
+      *memo = {parent, script, pcOffset, saved};
+    }
+    parent = saved;
+  }
+
+  frame.set(parent);
+  *handled = true;
+  return true;
 }
 
 // Whether a tier frame that was entered while `recorded` was the current
@@ -1578,6 +1706,18 @@ bool SavedStacks::insertFrames(JSContext* cx, MutableHandle<SavedFrame*> frame,
                                HandleObject startAtObj) {
   MOZ_ASSERT_IF(startAtObj, startAtObj->isCallable());
 
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  if (capture.is<JS::AllFrames>() && !startAtObj) {
+    bool handled;
+    if (!saveTierStack(cx, frame, &handled)) {
+      return false;
+    }
+    if (handled) {
+      return true;
+    }
+  }
+#endif
+
   // In order to look up a cached SavedFrame object, we need to have its parent
   // SavedFrame, which means we need to walk the stack from oldest frame to
   // youngest. However, FrameIter walks the stack from youngest frame to
@@ -1691,6 +1831,33 @@ bool SavedStacks::insertFrames(JSContext* cx, MutableHandle<SavedFrame*> frame,
       if (!seenStartAt && startAt->hasBaseScript() &&
           startAt->baseScript() == tierScript) {
         seenStartAt = true;
+      }
+
+      // The same rules as for the async parents of activations below.
+      if (tier.front().asyncStack &&
+          (tier.front().asyncCallIsExplicit || (!act && tier.isLast())) &&
+          !capture.is<JS::FirstSubsumedFrame>() &&
+          unreachedEvalTargets.empty()) {
+        tierSatisfied = true;
+        if (stackChain.empty()) {
+          return true;  // the trace stays empty
+        }
+        const char* cause = tier.front().asyncCause;
+        causeAtom = AtomizeUTF8Chars(cx, cause, strlen(cause));
+        if (!causeAtom) {
+          return false;
+        }
+        Maybe<size_t> maxFrames;
+        if (capture.is<JS::MaxFrames>() &&
+            capture.as<JS::MaxFrames>().maxFrames != 0) {
+          maxFrames.emplace(capture.as<JS::MaxFrames>().maxFrames);
+        }
+        asyncParent = tier.front().asyncStack;
+        if (!adoptAsyncStack(cx, &asyncParent, causeAtom, maxFrames)) {
+          return false;
+        }
+        stackChain[stackChain.length() - 1].setParent(asyncParent);
+        return true;
       }
       if (framePushed && capture.is<JS::MaxFrames>()) {
         capture.as<JS::MaxFrames>().maxFrames--;

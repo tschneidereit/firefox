@@ -39,6 +39,7 @@ class AbstractGeneratorObject;
 class Activation;
 class NativeObject;
 class ObjectFuse;
+class SavedFrame;
 class SharedShape;
 class RegExpShared;
 class RunState;
@@ -70,6 +71,12 @@ struct ExternalTierFrame {
   uint32_t pcOffset;
   // The value of `cx->activation()` when the tier was entered, or null.
   js::Activation* activation;
+  // The async parent, for the oldest frame of each entry into the tier. An
+  // entry takes over the context's `asyncStackForNewActivations`, cause and
+  // kind while it runs, as an `Activation` does. Null for all other frames.
+  js::SavedFrame* asyncStack = nullptr;
+  const char* asyncCause = nullptr;
+  bool asyncCallIsExplicit = false;
 };
 
 // Every hook receives the context the engine is running on. The one site
