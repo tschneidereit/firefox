@@ -1717,7 +1717,7 @@ void ExternalOrEngineFrame(JSContext* cx, unsigned skip,
   closure.wanted = skip + 1;
   JS::AutoAssertNoGC nogc(cx);
   hooks->forEachFrame(
-      cx,
+      cx, 0,
       [](void* data, const JS::ExternalTierFrame& f) -> bool {
         auto* c = static_cast<Closure*>(data);
         c->frames[c->count++] = f;
