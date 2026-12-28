@@ -1437,8 +1437,18 @@ uint32_t SMRegExpMacroAssembler::CaseInsensitiveCompareUnicode(
     if (c1 != c2) {
       // Unicode regexps use the common and simple case-folding
       // mappings of the Unicode Character Database.
-      c1 = js::unicode::FoldCase(c1);
-      c2 = js::unicode::FoldCase(c2);
+      if (i > 0 && js::unicode::IsLeadSurrogate(substring1[i - 1]) &&
+          js::unicode::IsTrailSurrogate(c1) &&
+          js::unicode::IsTrailSurrogate(c2)) {
+        // Outside of the BMP, the mapping is the lower case, which has the same
+        // lead surrogate. Those of the two strings were equal.
+        char16_t lead = substring1[i - 1];
+        c1 = js::unicode::ToLowerCaseNonBMPTrail(lead, c1);
+        c2 = js::unicode::ToLowerCaseNonBMPTrail(lead, c2);
+      } else {
+        c1 = js::unicode::FoldCase(c1);
+        c2 = js::unicode::FoldCase(c2);
+      }
       if (c1 != c2) {
         return 0;
       }
