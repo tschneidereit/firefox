@@ -33,8 +33,10 @@
 #include "js/friend/StackLimits.h"  // js::AutoCheckRecursionLimit
 #include "js/RegExpFlags.h"
 #include "js/Value.h"
+#include "js/Vector.h"
 #include "threading/ExclusiveData.h"
 #include "util/DifferentialTesting.h"
+#include "util/Unicode.h"
 #include "vm/JSContext.h"
 #include "vm/MutexIDs.h"
 #include "vm/NativeObject.h"
@@ -487,74 +489,69 @@ class Utf16 {
 
 #ifndef V8_INTL_SUPPORT
 
-// A cache used in case conversion.  It caches the value for characters
-// that either have no mapping or map to a single character independent
-// of context.  Characters that map to more than one character or that
-// map differently depending on context are always looked up.
-// Origin:
-// https://github.com/v8/v8/blob/b4bfbce6f91fc2cc72178af42bb3172c5f5eaebb/src/strings/unicode.h#L64-L88
-template <class T, int size = 256>
-class Mapping {
+// Case mapping without ICU, from the engine's own tables. Two characters match
+// each other with the `i` flag if they have the same canonical character: the
+// simple case folding with the `u` or `v` flag (`unicode`), and else the upper
+// case, with the exceptions of the specification.
+class CaseMapping {
  public:
-  inline Mapping() = default;
-  inline int get(uchar c, uchar n, uchar* result) {
-    CacheEntry entry = entries_[c & kMask];
-    if (entry.code_point_ == c) {
-      if (entry.offset_ == 0) {
-        return 0;
-      } else {
-        result[0] = c + entry.offset_;
-        return 1;
-      }
-    } else {
-      return CalculateValue(c, n, result);
-    }
-  }
+  static const int kMaxEquivalents = 4;
+
+  static uchar Canonicalize(uchar c, bool unicode);
+
+  // Whether another character outside of the BMP matches `c` with `unicode`.
+  static bool HasNonBmpEquivalents(uchar c);
+
+  // Calls `f(c, canonical)` for each character that isn't the canonical one, in
+  // ascending order.
+  template <typename F>
+  static void ForEach(bool unicode, F&& f);
+
+  // Sets `letters` to all characters that match `c`, which must be in the BMP,
+  // in ascending order. Returns how many there are.
+  int GetEquivalents(uchar c, bool unicode, uchar letters[kMaxEquivalents]);
 
  private:
-  int CalculateValue(uchar c, uchar n, uchar* result) {
-    bool allow_caching = true;
-    int length = T::Convert(c, n, result, &allow_caching);
-    if (allow_caching) {
-      if (length == 1) {
-        entries_[c & kMask] = CacheEntry(c, result[0] - c);
-        return 1;
-      } else {
-        entries_[c & kMask] = CacheEntry(c, 0);
-        return 0;
+  struct Entry {
+    char16_t canonical;
+    char16_t character;
+  };
+  using Entries = js::Vector<Entry, 0, js::SystemAllocPolicy>;
+
+  // The pairs of `ForEach` in the BMP, sorted by the canonical character.
+  // Filled on the first use.
+  Entries entries_[2];
+};
+
+template <typename F>
+void CaseMapping::ForEach(bool unicode, F&& f) {
+  // CJK ideographs have no case. Skip all blocks that have the same page in the
+  // table as they do.
+  constexpr char16_t kNoCase = 0x4E00;
+  constexpr uint32_t kFoldingShift = 5;
+  const uint32_t shift = unicode ? kFoldingShift : js::unicode::CharInfoShift;
+  const uint8_t* pages =
+      unicode ? js::unicode::folding_index1 : js::unicode::index1;
+  for (uint32_t start = 0; start <= 0xFFFF; start += 1 << shift) {
+    if (pages[start >> shift] == pages[kNoCase >> shift]) {
+      continue;
+    }
+    for (uchar c = start; c < start + (1 << shift); c++) {
+      uchar canonical = Canonicalize(c, unicode);
+      if (canonical != c) {
+        f(c, canonical);
       }
-    } else {
-      return length;
     }
   }
-
-  struct CacheEntry {
-    inline CacheEntry() : code_point_(kNoChar), offset_(0) {}
-    inline CacheEntry(uchar code_point, signed offset)
-        : code_point_(code_point), offset_(offset) {}
-    uchar code_point_;
-    signed offset_;
-    static const int kNoChar = (1 << 21) - 1;
-  };
-  static const int kSize = size;
-  static const int kMask = kSize - 1;
-  CacheEntry entries_[kSize];
-};
-
-// Origin:
-// https://github.com/v8/v8/blob/b4bfbce6f91fc2cc72178af42bb3172c5f5eaebb/src/strings/unicode.h#L241-L252
-struct Ecma262Canonicalize {
-  static const int kMaxWidth = 1;
-  static int Convert(uchar c, uchar n, uchar* result, bool* allow_caching_ptr);
-};
-struct Ecma262UnCanonicalize {
-  static const int kMaxWidth = 4;
-  static int Convert(uchar c, uchar n, uchar* result, bool* allow_caching_ptr);
-};
-struct CanonicalizationRange {
-  static const int kMaxWidth = 1;
-  static int Convert(uchar c, uchar n, uchar* result, bool* allow_caching_ptr);
-};
+  if (unicode) {
+#  define FOLD_RANGE(FROM, TO, LEAD, TRAIL_FROM, TRAIL_TO, DIFF) \
+    for (uchar c = FROM; c <= TO; c++) {                         \
+      f(c, uchar(c + DIFF));                                     \
+    }
+    FOR_EACH_NON_BMP_LOWERCASE(FOLD_RANGE)
+#  undef FOLD_RANGE
+  }
+}
 
 #endif  // !V8_INTL_SUPPORT
 
@@ -1436,22 +1433,10 @@ class Isolate {
   void StackOverflow() {}
 
 #ifndef V8_INTL_SUPPORT
-  unibrow::Mapping<unibrow::Ecma262UnCanonicalize>* jsregexp_uncanonicalize() {
-    return &jsregexp_uncanonicalize_;
-  }
-  unibrow::Mapping<unibrow::Ecma262Canonicalize>*
-  regexp_macro_assembler_canonicalize() {
-    return &regexp_macro_assembler_canonicalize_;
-  }
-  unibrow::Mapping<unibrow::CanonicalizationRange>* jsregexp_canonrange() {
-    return &jsregexp_canonrange_;
-  }
+  unibrow::CaseMapping* case_mapping() { return &case_mapping_; }
 
  private:
-  unibrow::Mapping<unibrow::Ecma262UnCanonicalize> jsregexp_uncanonicalize_;
-  unibrow::Mapping<unibrow::Ecma262Canonicalize>
-      regexp_macro_assembler_canonicalize_;
-  unibrow::Mapping<unibrow::CanonicalizationRange> jsregexp_canonrange_;
+  unibrow::CaseMapping case_mapping_;
 #endif  // !V8_INTL_SUPPORT
 
  public:

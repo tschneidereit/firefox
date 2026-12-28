@@ -961,14 +961,9 @@ int GetCaseIndependentLetters(Isolate* isolate, base::uc16 character,
   DCHECK(ContainsOnlyUtf16CodeUnits(letters, items));
   return items;
 #else
+  DCHECK_GE(letter_length, unibrow::CaseMapping::kMaxEquivalents);
   int length =
-      isolate->jsregexp_uncanonicalize()->get(character, '\0', letters);
-  // Unibrow returns 0 or 1 for characters where case independence is
-  // trivial.
-  if (length == 0) {
-    letters[0] = character;
-    length = 1;
-  }
+      isolate->case_mapping()->GetEquivalents(character, unicode, letters);
 
   if (one_byte_subject) {
     int new_length = 0;
@@ -2565,11 +2560,9 @@ EmitResult Trace::AdvanceCurrentPositionInTrace(int by, Compiler* compiler) {
 void TextNode::MakeCaseIndependent(Isolate* isolate, bool is_one_byte,
                                    Flags flags) {
   if (!IsIgnoreCase(flags)) return;
-#ifdef V8_INTL_SUPPORT
   // This is done in an earlier step when generating the nodes from the AST
   // because we may have to split up into separate nodes.
   if (NeedsUnicodeCaseEquivalents(flags)) return;
-#endif
 
   int element_count = elements()->length();
   for (int i = 0; i < element_count; i++) {

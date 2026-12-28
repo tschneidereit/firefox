@@ -494,6 +494,51 @@ Node* UnanchoredAdvance(Compiler* compiler, Node* on_success) {
 
 }  // namespace
 
+#ifndef V8_INTL_SUPPORT
+namespace {
+
+// Adds all characters to canonical `ranges` that match one in them.
+void AddEquivalents(ZoneList<CharacterRange>* ranges, Zone* zone,
+                    bool unicode) {
+  // First add the canonical character of each one in the ranges, and then all
+  // characters that have one of these.
+  for (bool add_canonical : {true, false}) {
+    DCHECK(CharacterRange::IsCanonical(ranges));
+    const int length = ranges->length();
+    auto contains = [&](base::uc32 c) {
+      int low = 0;
+      int high = length;
+      while (low < high) {
+        int middle = (low + high) / 2;
+        if (ranges->at(middle).to() < c) {
+          low = middle + 1;
+        } else {
+          high = middle;
+        }
+      }
+      return low < length && ranges->at(low).from() <= c;
+    };
+    std::optional<CharacterRange> added;
+    unibrow::CaseMapping::ForEach(
+        unicode, [&](base::uc32 c, base::uc32 canonical) {
+          base::uc32 have = add_canonical ? c : canonical;
+          base::uc32 add = add_canonical ? canonical : c;
+          if (!contains(have) || contains(add)) return;
+          if (added && added->to() + 1 == add) {
+            added = CharacterRange::Range(added->from(), add);
+            return;
+          }
+          if (added) ranges->Add(*added, zone);
+          added = CharacterRange::Singleton(add);
+        });
+    if (added) ranges->Add(*added, zone);
+    CharacterRange::Canonicalize(ranges);
+  }
+}
+
+}  // namespace
+#endif  // !V8_INTL_SUPPORT
+
 // static
 // Only for /ui and /vi, not for /i regexps.
 void CharacterRange::AddUnicodeCaseEquivalents(ZoneList<CharacterRange>* ranges,
@@ -522,6 +567,9 @@ void CharacterRange::AddUnicodeCaseEquivalents(ZoneList<CharacterRange>* ranges,
   }
   // No errors and everything we collected have been ranges.
   Canonicalize(ranges);
+#else
+  if (ranges->length() == 1 && ranges->at(0).IsEverything(kNonBmpEnd)) return;
+  AddEquivalents(ranges, zone, /* unicode = */ true);
 #endif  // V8_INTL_SUPPORT
 }
 
@@ -827,52 +875,31 @@ bool CharAtEquals(bool ignore_case, int index, const Atom* a, const Atom* b) {
 
 #else
 
-unibrow::uchar Canonical(
-    unibrow::Mapping<unibrow::Ecma262Canonicalize>* canonicalize,
-    unibrow::uchar c) {
-  unibrow::uchar chars[unibrow::Ecma262Canonicalize::kMaxWidth];
-  int length = canonicalize->get(c, '\0', chars);
-  DCHECK_LE(length, 1);
-  unibrow::uchar canonical = c;
-  if (length == 1) canonical = chars[0];
-  return canonical;
+int CompareCaseInsensitive(bool unicode, unibrow::uchar a, unibrow::uchar b) {
+  return static_cast<int>(unibrow::CaseMapping::Canonicalize(a, unicode)) -
+         static_cast<int>(unibrow::CaseMapping::Canonicalize(b, unicode));
 }
 
-int CompareCaseInsensitive(
-    unibrow::Mapping<unibrow::Ecma262Canonicalize>* canonicalize,
-    unibrow::uchar a, unibrow::uchar b) {
-  if (a == b) return 0;
-  if (a >= 'a' || b >= 'a') {
-    a = Canonical(canonicalize, a);
-    b = Canonical(canonicalize, b);
-  }
-  return static_cast<int>(a) - static_cast<int>(b);
-}
-
-int CompareFirstCharCaseInsensitive(
-    unibrow::Mapping<unibrow::Ecma262Canonicalize>* canonicalize,
-    Tree* const* a, Tree* const* b) {
+int CompareFirstCharCaseInsensitive(bool unicode, Tree* const* a,
+                                    Tree* const* b) {
   Atom* atom1 = FirstAtom(*a);
   Atom* atom2 = FirstAtom(*b);
-  return CompareCaseInsensitive(canonicalize, atom1->data().at(0),
+  return CompareCaseInsensitive(unicode, atom1->data().at(0),
                                 atom2->data().at(0));
 }
 
-bool Equals(bool ignore_case,
-            unibrow::Mapping<unibrow::Ecma262Canonicalize>* canonicalize,
-            unibrow::uchar a, unibrow::uchar b) {
+bool Equals(bool ignore_case, bool unicode, unibrow::uchar a,
+            unibrow::uchar b) {
   if (a == b) return true;
   if (ignore_case) {
-    return CompareCaseInsensitive(canonicalize, a, b) == 0;
+    return CompareCaseInsensitive(unicode, a, b) == 0;
   }
   return false;  // Case-sensitive equality already checked above.
 }
 
-bool CharAtEquals(bool ignore_case,
-                  unibrow::Mapping<unibrow::Ecma262Canonicalize>* canonicalize,
-                  int index, const Atom* a, const Atom* b) {
-  return Equals(ignore_case, canonicalize, a->data().at(index),
-                b->data().at(index));
+bool CharAtEquals(bool ignore_case, bool unicode, int index, const Atom* a,
+                  const Atom* b) {
+  return Equals(ignore_case, unicode, a->data().at(index), b->data().at(index));
 }
 
 #endif  // V8_INTL_SUPPORT
@@ -915,10 +942,9 @@ bool Disjunction::SortConsecutiveAtoms(Compiler* compiler) {
       alternatives->StableSort(CompareFirstCharCaseInsensitive, first_atom,
                                i - first_atom);
 #else
-      unibrow::Mapping<unibrow::Ecma262Canonicalize>* canonicalize =
-          compiler->isolate()->regexp_macro_assembler_canonicalize();
-      auto compare_closure = [canonicalize](Tree* const* a, Tree* const* b) {
-        return CompareFirstCharCaseInsensitive(canonicalize, a, b);
+      const bool unicode = IsEitherUnicode(compiler->flags());
+      auto compare_closure = [unicode](Tree* const* a, Tree* const* b) {
+        return CompareFirstCharCaseInsensitive(unicode, a, b);
       };
       alternatives->StableSort(compare_closure, first_atom, i - first_atom);
 #endif  // V8_INTL_SUPPORT
@@ -951,12 +977,8 @@ void Disjunction::RationalizeConsecutiveAtoms(Compiler* compiler) {
 #ifdef V8_INTL_SUPPORT
     icu::UnicodeString common_prefix(atom->data().at(0));
 #else
-    unibrow::Mapping<unibrow::Ecma262Canonicalize>* const canonicalize =
-        compiler->isolate()->regexp_macro_assembler_canonicalize();
+    const bool unicode = IsEitherUnicode(compiler->flags());
     unibrow::uchar common_prefix = atom->data().at(0);
-    if (ignore_case) {
-      common_prefix = Canonical(canonicalize, common_prefix);
-    }
 #endif  // V8_INTL_SUPPORT
     int first_with_prefix = i;
     int prefix_length = atom->length();
@@ -970,7 +992,7 @@ void Disjunction::RationalizeConsecutiveAtoms(Compiler* compiler) {
       if (!Equals(ignore_case, new_prefix, common_prefix)) break;
 #else
       unibrow::uchar new_prefix = alt_atom->data().at(0);
-      if (!Equals(ignore_case, canonicalize, new_prefix, common_prefix)) break;
+      if (!Equals(ignore_case, unicode, new_prefix, common_prefix)) break;
 #endif  // V8_INTL_SUPPORT
       prefix_length = std::min(prefix_length, alt_atom->length());
       i++;
@@ -990,7 +1012,7 @@ void Disjunction::RationalizeConsecutiveAtoms(Compiler* compiler) {
 #ifdef V8_INTL_SUPPORT
           if (!CharAtEquals(ignore_case, k, alt_atom, old_atom)) {
 #else
-          if (!CharAtEquals(ignore_case, canonicalize, k, alt_atom, old_atom)) {
+          if (!CharAtEquals(ignore_case, unicode, k, alt_atom, old_atom)) {
 #endif  // V8_INTL_SUPPORT
             prefix_length = k;
             break;
@@ -1671,8 +1693,8 @@ void CharacterRange::AddCaseEquivalents(Isolate* isolate, Zone* zone,
                                         ZoneList<CharacterRange>* ranges,
                                         bool is_one_byte) {
   CharacterRange::Canonicalize(ranges);
-  int range_count = ranges->length();
 #ifdef V8_INTL_SUPPORT
+  int range_count = ranges->length();
   icu::UnicodeSet others;
   for (int i = 0; i < range_count; i++) {
     CharacterRange range = ranges->at(i);
@@ -1717,71 +1739,7 @@ void CharacterRange::AddCaseEquivalents(Isolate* isolate, Zone* zone,
     }
   }
 #else
-  for (int i = 0; i < range_count; i++) {
-    CharacterRange range = ranges->at(i);
-    base::uc32 bottom = range.from();
-    if (bottom > kMaxUtf16CodeUnit) continue;
-    base::uc32 top = std::min({range.to(), kMaxUtf16CodeUnitU});
-    // Nothing to be done for surrogates.
-    if (bottom >= kLeadSurrogateStart && top <= kTrailSurrogateEnd) continue;
-    if (is_one_byte && !RangeContainsLatin1Equivalents(range)) {
-      if (bottom > String::kMaxOneByteCharCode) continue;
-      if (top > String::kMaxOneByteCharCode) top = String::kMaxOneByteCharCode;
-    }
-    unibrow::uchar chars[unibrow::Ecma262UnCanonicalize::kMaxWidth];
-    if (top == bottom) {
-      // If this is a singleton we just expand the one character.
-      int length = isolate->jsregexp_uncanonicalize()->get(bottom, '\0', chars);
-      for (int j = 0; j < length; j++) {
-        base::uc32 chr = chars[j];
-        if (chr != bottom) {
-          ranges->Add(CharacterRange::Singleton(chars[j]), zone);
-        }
-      }
-    } else {
-      // If this is a range we expand the characters block by block, expanding
-      // contiguous subranges (blocks) one at a time.  The approach is as
-      // follows.  For a given start character we look up the remainder of the
-      // block that contains it (represented by the end point), for instance we
-      // find 'z' if the character is 'c'.  A block is characterized by the
-      // property that all characters uncanonicalize in the same way, except
-      // that each entry in the result is incremented by the distance from the
-      // first element.  So a-z is a block because 'a' uncanonicalizes to ['a',
-      // 'A'] and the k'th letter uncanonicalizes to ['a' + k, 'A' + k].  Once
-      // we've found the end point we look up its uncanonicalization and
-      // produce a range for each element.  For instance for [c-f] we look up
-      // ['z', 'Z'] and produce [c-f] and [C-F].  We then only add a range if
-      // it is not already contained in the input, so [c-f] will be skipped but
-      // [C-F] will be added.  If this range is not completely contained in a
-      // block we do this for all the blocks covered by the range (handling
-      // characters that is not in a block as a "singleton block").
-      unibrow::uchar equivalents[unibrow::Ecma262UnCanonicalize::kMaxWidth];
-      base::uc32 pos = bottom;
-      while (pos <= top) {
-        int length =
-            isolate->jsregexp_canonrange()->get(pos, '\0', equivalents);
-        base::uc32 block_end;
-        if (length == 0) {
-          block_end = pos;
-        } else {
-          DCHECK_EQ(1, length);
-          block_end = equivalents[0];
-        }
-        int end = (block_end > top) ? top : block_end;
-        length = isolate->jsregexp_uncanonicalize()->get(block_end, '\0',
-                                                         equivalents);
-        for (int j = 0; j < length; j++) {
-          base::uc32 c = equivalents[j];
-          base::uc32 range_from = c - (block_end - pos);
-          base::uc32 range_to = c - (block_end - end);
-          if (!(bottom <= range_from && range_to <= top)) {
-            ranges->Add(CharacterRange::Range(range_from, range_to), zone);
-          }
-        }
-        pos = end + 1;
-      }
-    }
-  }
+  AddEquivalents(ranges, zone, /* unicode = */ false);
 #endif  // V8_INTL_SUPPORT
 }
 

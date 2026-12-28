@@ -1,4 +1,3 @@
-// |reftest| skip-if(!this.hasOwnProperty("Intl"))
 // Back references with the `u` flag to letters outside of the BMP. Each regexp runs
 // often enough to be compiled to native code.
 

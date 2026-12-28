@@ -1408,10 +1408,8 @@ uint32_t SMRegExpMacroAssembler::CaseInsensitiveCompareNonUnicode(
       c1 = CaseFolding::Canonicalize(c1);
       c2 = CaseFolding::Canonicalize(c2);
 #else
-      // If we aren't building with ICU, fall back to `/iu` mode. The only
-      // differences are in corner cases.
-      c1 = js::unicode::FoldCase(c1);
-      c2 = js::unicode::FoldCase(c2);
+      c1 = v8::unibrow::CaseMapping::Canonicalize(c1, /* unicode = */ false);
+      c2 = v8::unibrow::CaseMapping::Canonicalize(c2, /* unicode = */ false);
 #endif
       if (c1 != c2) {
         return 0;

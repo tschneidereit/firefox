@@ -69,8 +69,20 @@ int RegExpMacroAssembler::CaseInsensitiveCompareNonUnicode(Address byte_offset1,
   }
   return 1;
 #else
-  return CaseInsensitiveCompareUnicode(byte_offset1, byte_offset2, byte_length,
-                                       isolate);
+  // This function is not allowed to cause a garbage collection, as above.
+  DisallowGarbageCollection no_gc;
+  DCHECK_EQ(0, byte_length % 2);
+  base::uc16* substring1 = reinterpret_cast<base::uc16*>(byte_offset1);
+  base::uc16* substring2 = reinterpret_cast<base::uc16*>(byte_offset2);
+  for (size_t i = 0; i < byte_length >> 1; i++) {
+    unibrow::uchar c1 = substring1[i];
+    unibrow::uchar c2 = substring2[i];
+    if (c1 != c2 && unibrow::CaseMapping::Canonicalize(c1, false) !=
+                        unibrow::CaseMapping::Canonicalize(c2, false)) {
+      return 0;
+    }
+  }
+  return 1;
 #endif
 }
 
@@ -92,25 +104,26 @@ int RegExpMacroAssembler::CaseInsensitiveCompareUnicode(Address byte_offset1,
   return uni_str_1.caseCompare(reinterpret_cast<const char16_t*>(byte_offset2),
                                length, U_FOLD_CASE_DEFAULT) == 0;
 #else
-  base::uc16* substring1 = reinterpret_cast<base::uc16*>(byte_offset1);
-  base::uc16* substring2 = reinterpret_cast<base::uc16*>(byte_offset2);
-  size_t length = byte_length >> 1;
-  DCHECK_NOT_NULL(isolate);
-  unibrow::Mapping<unibrow::Ecma262Canonicalize>* canonicalize =
-      isolate->regexp_macro_assembler_canonicalize();
-  for (size_t i = 0; i < length; i++) {
-    unibrow::uchar c1 = substring1[i];
-    unibrow::uchar c2 = substring2[i];
-    if (c1 != c2) {
-      unibrow::uchar s1[1] = {c1};
-      canonicalize->get(c1, '\0', s1);
-      if (s1[0] != c2) {
-        unibrow::uchar s2[1] = {c2};
-        canonicalize->get(c2, '\0', s2);
-        if (s1[0] != s2[0]) {
-          return 0;
-        }
-      }
+  auto code_point = [length = byte_length >> 1](const base::uc16* chars,
+                                                size_t i) -> unibrow::uchar {
+    if (i + 1 < length && unibrow::Utf16::IsLeadSurrogate(chars[i]) &&
+        unibrow::Utf16::IsTrailSurrogate(chars[i + 1])) {
+      return unibrow::Utf16::CombineSurrogatePair(chars[i], chars[i + 1]);
+    }
+    return chars[i];
+  };
+  const base::uc16* substring1 = reinterpret_cast<base::uc16*>(byte_offset1);
+  const base::uc16* substring2 = reinterpret_cast<base::uc16*>(byte_offset2);
+  for (size_t i = 0; i < byte_length >> 1; i++) {
+    unibrow::uchar c1 = code_point(substring1, i);
+    unibrow::uchar c2 = code_point(substring2, i);
+    if (c1 != c2 && unibrow::CaseMapping::Canonicalize(c1, true) !=
+                        unibrow::CaseMapping::Canonicalize(c2, true)) {
+      return 0;
+    }
+    if (c1 > unibrow::Utf16::kMaxNonSurrogateCharCode) {
+      // Skip the second half of the pair.
+      i++;
     }
   }
   return 1;

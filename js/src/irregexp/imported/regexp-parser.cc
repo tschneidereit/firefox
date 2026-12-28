@@ -242,8 +242,10 @@ bool TextBuilder::NeedsDesugaringForIgnoreCase(base::uc32 c) {
     set.removeAllStrings();
     return set.size() > 1;
   }
-  // In the case where ICU is not included, we act as if the unicode flag is
-  // not set, and do not desugar.
+#else
+  if (IsUnicodeMode() && ignore_case()) {
+    return unibrow::CaseMapping::HasNonBmpEquivalents(c);
+  }
 #endif  // V8_INTL_SUPPORT
   return false;
 }
@@ -2700,7 +2702,7 @@ Tree* ParserImpl<CharT>::ParseClassStringDisjunction(
 #ifdef V8_INTL_SUPPORT
         c = u_foldCase(c, U_FOLD_CASE_DEFAULT);
 #else
-        c = AsciiAlphaToLower(c);
+        c = unibrow::CaseMapping::Canonicalize(c, /* unicode = */ true);
 #endif
       }
       string->Add(c, zone());
