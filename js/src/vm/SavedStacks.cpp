@@ -237,6 +237,11 @@ struct MOZ_STACK_CLASS SavedFrame::Lookup {
   jsbytecode* pc;
   Activation* activation;
 
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  // The position of an external tier's frame, if its saved frame can be reused.
+  Maybe<uint32_t> tierIndex;
+#endif
+
   void trace(JSTracer* trc) {
     TraceRoot(trc, &source, "SavedFrame::Lookup::source");
     TraceRoot(trc, &functionDisplayName,
@@ -268,6 +273,9 @@ class WrappedPtrOperations<SavedFrame::Lookup, Wrapper> {
   Maybe<LiveSavedFrameCache::FramePtr> framePtr() { return value().framePtr; }
   jsbytecode* pc() { return value().pc; }
   Activation* activation() { return value().activation; }
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  Maybe<uint32_t> tierIndex() { return value().tierIndex; }
+#endif
 };
 
 template <typename Wrapper>
@@ -281,6 +289,10 @@ class MutableWrappedPtrOperations<SavedFrame::Lookup, Wrapper>
   void setAsyncCause(Handle<JSAtom*> asyncCause) {
     value().asyncCause = asyncCause;
   }
+
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+  void setTierIndex(uint32_t index) { value().tierIndex = Some(index); }
+#endif
 };
 
 /* static */
@@ -1421,37 +1433,50 @@ static inline bool captureIsSatisfied(JSContext* cx, JSPrincipals* principals,
 }
 
 #ifdef JS_EXTERNAL_COMPILER_HOOKS
-bool ExternalTierFrames::init(JSContext* cx) {
-  JS::ExternalCompilerHooks* hooks = cx->externalCompilerHooks();
+void ExternalTierFrames::fetch() {
+  length_ = 0;
+  next_ = 0;
+  more_ = false;
+  JS::ExternalCompilerHooks* hooks = cx_->externalCompilerHooks();
   if (!hooks || !hooks->forEachFrame) {
-    return true;
+    return;
   }
-  struct Closure {
-    ExternalTierFrames* self;
-    bool ok = true;
-  } closure{this};
-  JS::AutoAssertNoGC nogc(cx);
+  JS::AutoAssertNoGC nogc(cx_);
   hooks->forEachFrame(
-      cx,
+      cx_, fetched_,
       [](void* data, const JS::ExternalTierFrame& f) -> bool {
-        auto* c = static_cast<Closure*>(data);
+        auto* self = static_cast<ExternalTierFrames*>(data);
         if (!f.script || f.pcOffset >= f.script->length()) {
+          self->fetched_++;
           return true;
         }
-        c->ok = c->self->frames_.append(f);
-        return c->ok;
+        if (self->length_ == ChunkSize) {
+          self->more_ = true;
+          return false;
+        }
+        self->fetched_++;
+        self->chunk_[self->length_++] = f;
+        return true;
       },
-      &closure);
-  return closure.ok;
+      this);
 }
 
 void ExternalTierFrames::trace(JSTracer* trc) {
-  for (JS::ExternalTierFrame& f : frames_) {
+  for (size_t i = next_; i < length_; i++) {
+    JS::ExternalTierFrame& f = chunk_[i];
     TraceRoot(trc, &f.script, "ExternalTierFrames script");
     if (f.asyncStack) {
       TraceRoot(trc, &f.asyncStack, "ExternalTierFrames asyncStack");
     }
+    if (f.saved) {
+      TraceRoot(trc, &f.saved, "ExternalTierFrames saved");
+    }
   }
+}
+
+SavedFrame* ExternalTierFrames::saved() const {
+  SavedFrame* saved = front().saved;
+  return saved && saved->realm() == cx_->realm() ? saved : nullptr;
 }
 
 SavedStacks::TierFrameMemo* SavedStacks::tierFrameMemoEntry(
@@ -1493,25 +1518,57 @@ bool SavedStacks::adoptTierAsyncStack(JSContext* cx,
   return true;
 }
 
+namespace {
+// The frames that `saveTierStack` has to make saved frames for.
+class MOZ_RAII TierFramesToSave : private JS::CustomAutoRooter {
+  struct Frame {
+    JSScript* script;
+    uint32_t pcOffset;
+    uint32_t index;
+  };
+  Vector<Frame, 16, TempAllocPolicy> frames_;
+
+  void trace(JSTracer* trc) override {
+    for (Frame& f : frames_) {
+      TraceRoot(trc, &f.script, "TierFramesToSave script");
+    }
+  }
+
+ public:
+  explicit TierFramesToSave(JSContext* cx)
+      : JS::CustomAutoRooter(cx), frames_(cx) {}
+  bool append(const JS::ExternalTierFrame& f) {
+    return frames_.append(Frame{f.script, f.pcOffset, f.index});
+  }
+  size_t length() const { return frames_.length(); }
+  const Frame& operator[](size_t i) const { return frames_[i]; }
+};
+}  // namespace
+
 bool SavedStacks::saveTierStack(JSContext* cx, MutableHandle<SavedFrame*> frame,
                                 bool* handled) {
   *handled = false;
   if (cx->activation()) {
     return true;
   }
-  ExternalTierFrames tier(cx);
-  if (!tier.init(cx)) {
-    return false;
-  }
 
-  size_t length = tier.length();
+  // Go down to a frame whose saved frame is known, to an async parent, or to
+  // the end.
   Rooted<SavedFrame*> parent(cx);
-  for (size_t i = 0; i < tier.length(); i++) {
-    const JS::ExternalTierFrame& f = tier[i];
+  TierFramesToSave frames(cx);
+  for (ExternalTierFrames tier(cx); !tier.done(); tier.popFront()) {
+    const JS::ExternalTierFrame& f = tier.front();
     if (f.script->realm() != cx->realm()) {
       return true;
     }
-    if (f.asyncStack && (f.asyncCallIsExplicit || i + 1 == tier.length())) {
+    parent = tier.saved();
+    if (parent) {
+      break;
+    }
+    if (!frames.append(f)) {
+      return false;
+    }
+    if (f.asyncStack && (f.asyncCallIsExplicit || tier.isLast())) {
       if (f.asyncStack->realm() != cx->realm()) {
         return true;
       }
@@ -1519,46 +1576,44 @@ bool SavedStacks::saveTierStack(JSContext* cx, MutableHandle<SavedFrame*> frame,
       if (!adoptTierAsyncStack(cx, &parent, f.asyncCause)) {
         return false;
       }
-      length = i + 1;
       break;
     }
   }
 
   Rooted<LocationValue> location(cx);
   RootedScript script(cx);
-  for (size_t i = length; i != 0; i--) {
-    uint32_t pcOffset = tier[i - 1].pcOffset;
-    TierFrameMemo* memo =
-        tierFrameMemoEntry(parent, tier[i - 1].script, pcOffset);
-    if (memo && memo->frame && memo->script == tier[i - 1].script &&
+  for (size_t i = frames.length(); i != 0; i--) {
+    uint32_t pcOffset = frames[i - 1].pcOffset;
+    script = frames[i - 1].script;
+    TierFrameMemo* memo = tierFrameMemoEntry(parent, script, pcOffset);
+    if (memo && memo->frame && memo->script == script &&
         memo->parent == parent && memo->pcOffset == pcOffset) {
       gc::ReadBarrier(memo->frame);
       parent = memo->frame;
-      continue;
+    } else {
+      if (!getLocation(cx, script, script->offsetToPC(pcOffset), &location)) {
+        return false;
+      }
+      Rooted<SavedFrame::Lookup> lookup(
+          cx, SavedFrame::Lookup(
+                  location.source(), location.sourceId(), location.line(),
+                  location.column(),
+                  script->function() ? script->function()->fullDisplayAtom()
+                                     : nullptr,
+                  nullptr, parent, script->realm()->principals(),
+                  script->mutedErrors()));
+      SavedFrame* saved = getOrCreateSavedFrame(cx, lookup);
+      if (!saved) {
+        return false;
+      }
+      // A GC can have dropped the table.
+      memo = tierFrameMemoEntry(parent, script, pcOffset);
+      if (memo) {
+        *memo = {parent, script, pcOffset, saved};
+      }
+      parent = saved;
     }
-
-    script = tier[i - 1].script;
-    if (!getLocation(cx, script, script->offsetToPC(pcOffset), &location)) {
-      return false;
-    }
-    Rooted<SavedFrame::Lookup> lookup(
-        cx, SavedFrame::Lookup(
-                location.source(), location.sourceId(), location.line(),
-                location.column(),
-                script->function() ? script->function()->fullDisplayAtom()
-                                   : nullptr,
-                nullptr, parent, script->realm()->principals(),
-                script->mutedErrors()));
-    SavedFrame* saved = getOrCreateSavedFrame(cx, lookup);
-    if (!saved) {
-      return false;
-    }
-    // A GC can have dropped the table.
-    memo = tierFrameMemoEntry(parent, script, pcOffset);
-    if (memo) {
-      *memo = {parent, script, pcOffset, saved};
-    }
-    parent = saved;
+    cx->externalCompilerHooks()->setSavedFrame(cx, frames[i - 1].index, parent);
   }
 
   frame.set(parent);
@@ -1613,7 +1668,7 @@ void ExternalNonBuiltinFrame(JSContext* cx, Activation* iterActivation,
   }
   JS::AutoAssertNoGC nogc(cx);
   hooks->forEachFrame(
-      cx,
+      cx, 0,
       [](void* data, const JS::ExternalTierFrame& f) -> bool {
         auto* c = static_cast<Closure*>(data);
         if (!TierFrameAbove(c->cx, f.activation, c->iterActivation)) {
@@ -1788,9 +1843,6 @@ bool SavedStacks::insertFrames(JSContext* cx, MutableHandle<SavedFrame*> frame,
   // The external tier's frames are merged with the engine's. They have no
   // frame pointer, so they aren't added to the live frame cache.
   ExternalTierFrames tier(cx);
-  if (!tier.init(cx)) {
-    return false;
-  }
   // Whether to stop adding tier frames, because the capture is satisfied or
   // the trace must stay empty.
   bool tierSatisfied = false;
@@ -1799,6 +1851,14 @@ bool SavedStacks::insertFrames(JSContext* cx, MutableHandle<SavedFrame*> frame,
   // if `act` is null.
   auto pushTierFrames = [&](Activation* act) -> bool {
     for (; !tier.done() && tier.aboveEngineFrame(cx, act); tier.popFront()) {
+      if (capture.is<JS::AllFrames>() && !startAt &&
+          unreachedEvalTargets.empty()) {
+        cachedParentFrame = tier.saved();
+        if (cachedParentFrame) {
+          tierSatisfied = true;
+          return true;
+        }
+      }
       tierScript = tier.script();
       jsbytecode* pc = tier.pc();
       {
@@ -1821,6 +1881,10 @@ bool SavedStacks::insertFrames(JSContext* cx, MutableHandle<SavedFrame*> frame,
                                     nullptr,  // parent (not known yet)
                                     principals, tierScript->mutedErrors())) {
           return false;
+        }
+        if (capture.is<JS::AllFrames>() && !startAt &&
+            unreachedEvalTargets.empty()) {
+          stackChain[stackChain.length() - 1].setTierIndex(tier.front().index);
         }
       }
       if (framePushed &&
@@ -2106,6 +2170,13 @@ bool SavedStacks::insertFrames(JSContext* cx, MutableHandle<SavedFrame*> frame,
     if (!frame) {
       return false;
     }
+
+#ifdef JS_EXTERNAL_COMPILER_HOOKS
+    if (lookup.tierIndex()) {
+      cx->externalCompilerHooks()->setSavedFrame(cx, *lookup.tierIndex(),
+                                                 frame);
+    }
+#endif
 
     if (capture.is<JS::AllFrames>() && lookup.framePtr()) {
       auto* cache = lookup.activation()->getLiveSavedFrameCache(cx);

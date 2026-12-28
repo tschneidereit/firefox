@@ -381,28 +381,43 @@ js::SavedFrame* UnwrapSavedFrame(JSContext* cx, JSPrincipals* principals,
  * when the tier was entered.
  */
 class MOZ_RAII ExternalTierFrames : private JS::CustomAutoRooter {
-  Vector<JS::ExternalTierFrame, 64, TempAllocPolicy> frames_;
+  // The frames are fetched as needed, because a capture often needs few.
+  static constexpr size_t ChunkSize = 8;
+  JSContext* cx_;
+  JS::ExternalTierFrame chunk_[ChunkSize];
+  size_t length_ = 0;
   size_t next_ = 0;
+  // The number of frames that the tier has reported, with ignored ones.
+  size_t fetched_ = 0;
+  // Whether there are more after `chunk_`.
+  bool more_ = false;
 
   void trace(JSTracer* trc) override;
+  void fetch();
 
  public:
   explicit ExternalTierFrames(JSContext* cx)
-      : JS::CustomAutoRooter(cx), frames_(cx) {}
+      : JS::CustomAutoRooter(cx), cx_(cx) {
+    fetch();
+  }
 
-  // Get the frames from the tier. Returns false on OOM, which is reported.
-  [[nodiscard]] bool init(JSContext* cx);
-
-  size_t length() const { return frames_.length(); }
-  const JS::ExternalTierFrame& operator[](size_t i) const { return frames_[i]; }
-
-  bool done() const { return next_ == frames_.length(); }
-  bool isLast() const { return next_ + 1 == frames_.length(); }
-  const JS::ExternalTierFrame& front() const { return frames_[next_]; }
+  bool done() const { return next_ == length_; }
+  bool isLast() const { return next_ + 1 == length_ && !more_; }
+  const JS::ExternalTierFrame& front() const {
+    MOZ_ASSERT(!done());
+    return chunk_[next_];
+  }
   JSScript* script() const { return front().script; }
   jsbytecode* pc() const { return script()->offsetToPC(front().pcOffset); }
   Activation* activation() const { return front().activation; }
-  void popFront() { next_++; }
+  // The saved frame for the next frame and all below it, if it is known and in
+  // the current realm.
+  SavedFrame* saved() const;
+  void popFront() {
+    if (++next_ == length_ && more_) {
+      fetch();
+    }
+  }
 
   // Whether the next tier frame is above an engine frame on `act`.
   bool aboveEngineFrame(JSContext* cx, Activation* act) const;

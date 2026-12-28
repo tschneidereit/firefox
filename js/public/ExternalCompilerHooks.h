@@ -78,6 +78,11 @@ struct ExternalTierFrame {
   js::SavedFrame* asyncStack = nullptr;
   const char* asyncCause = nullptr;
   bool asyncCallIsExplicit = false;
+  // The frame's position, counted from the oldest, for `setSavedFrame`.
+  uint32_t index = 0;
+  // What `setSavedFrame` set for the frame. Null if the frame or one of its
+  // callers has executed another op since.
+  js::SavedFrame* saved = nullptr;
 };
 
 // Every hook receives the context the engine is running on. The one site
@@ -161,15 +166,21 @@ struct ExternalCompilerHooks {
   // (0 leaves the engine's estimate alone).
   uint32_t minConstructorThisSlots;
 
-  // Calls `frame` for each of the tier's live frames on `cx`, newest first,
-  // until it returns false. Used for stack captures such as `Error.stack`, the
-  // location of an error, and queries for the scripted caller. A frame without
-  // a script, or with an offset outside its script, is ignored.
+  // Calls `frame` for the tier's live frames on `cx`, newest first and without
+  // the `skip` newest, until it returns false. Used for stack captures such as
+  // `Error.stack`, the location of an error, and queries for the scripted caller.
+  // A frame without a script, or with an offset outside its script, is ignored.
+  // The time must not depend on the number of frames that aren't reported and
+  // were reported before, or else captures at each level of a deep recursion take
+  // quadratic time.
   // Must not GC, run script or throw. An exception may be pending. Null if the
   // tier doesn't report its frames.
-  void (*forEachFrame)(JSContext* cx,
+  void (*forEachFrame)(JSContext* cx, size_t skip,
                        bool (*frame)(void* closure, const ExternalTierFrame& f),
                        void* closure);
+  // Stores the saved frame that stands for a frame and all its callers. The tier
+  // traces it. Must not GC. Set if `forEachFrame` is.
+  void (*setSavedFrame)(JSContext* cx, uint32_t index, js::SavedFrame* saved);
 
   // RegExp: decide a match before the engine's own matcher runs. Return true
   // with *status set to take over; false to fall through.
