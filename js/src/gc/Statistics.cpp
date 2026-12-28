@@ -188,7 +188,10 @@ static double t(TimeDuration duration) { return duration.ToMilliseconds(); }
 
 static TimeDuration TimeBetween(TimeStamp start, TimeStamp end) {
 #ifndef XP_WIN
+#  ifndef __wasi__
+  // A program resumed from a snapshot may have a clock that starts again.
   MOZ_ASSERT(end >= start);
+#  endif
 #else
   // Sadly this happens sometimes.
   if (end < start) {
